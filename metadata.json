@@ -1,0 +1,6 @@
+{
+  "name": "VoxScript",
+  "description": "Lightweight, 100% free multi-voice text-to-speech script studio with built-in device TTS and custom HTTP API voice routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

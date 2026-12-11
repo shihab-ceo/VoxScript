@@ -1,0 +1,21 @@
+package com.example.models
+
+import androidx.compose.runtime.Immutable
+import com.squareup.moshi.JsonClass
+
+/**
+ * Reusable voice character preset combining vocal timbre (pitch), delivery speed (rate),
+ * and an optional preferred/matched voice profile.
+ */
+@Immutable
+@JsonClass(generateAdapter = true)
+data class VoicePreset(
+  val id: String,
+  val name: String,
+  val subtitle: String = "",
+  val pitch: Float = VoiceProfile.DEFAULT_PITCH,
+  val rate: Float = VoiceProfile.DEFAULT_RATE,
+  val preferredVoiceProfileId: String? = null,
+  val voiceMatchKeywords: List<String> = emptyList(),
+  val isBuiltIn: Boolean = false,
+)

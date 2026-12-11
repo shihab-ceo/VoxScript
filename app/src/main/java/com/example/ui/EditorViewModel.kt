@@ -1,0 +1,605 @@
+package com.example.ui
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.models.ApiProviderConfig
+import com.example.models.PlaybackState
+import com.example.models.SegmentStatus
+import com.example.models.TextSegment
+import com.example.models.VoicePreset
+import com.example.models.VoiceProfile
+import com.example.models.WorkspaceSnapshot
+import com.example.services.audio.AudioDownloadManager
+import com.example.services.audio.AudioExportResult
+import com.example.services.audio.CacheStats
+import com.example.services.audio.SavedExportResult
+import com.example.services.audio.SequentialPlaybackController
+import com.example.services.tts.TtsRouter
+import com.example.services.tts.VoicePresetRepository
+import com.example.services.tts.WorkspaceAutoSaveRepository
+import com.example.utils.ModelDefaults
+import com.example.utils.ParseMode
+import com.example.utils.ScriptParser
+import com.example.utils.SegmentEditor
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Immutable
+sealed interface ExportUiEvent {
+  @Immutable
+  data class Success(
+    val saved: SavedExportResult?,
+    val message: String,
+  ) : ExportUiEvent
+
+  @Immutable
+  data class Error(val message: String) : ExportUiEvent
+}
+
+/**
+ * Lightweight ViewModel managing script editing, multi-voice parsing, character presets,
+ * segment updates, sequential playback control, real WAV/MP3 export, and automatic workspace persistence.
+ */
+@OptIn(FlowPreview::class)
+class EditorViewModel(
+  private val playbackController: SequentialPlaybackController,
+  private val ttsRouter: TtsRouter,
+  private val voicePresetRepository: VoicePresetRepository? = null,
+  private val workspaceAutoSaveRepository: WorkspaceAutoSaveRepository? = null,
+  private val audioDownloadManager: AudioDownloadManager? = null,
+  private val exportTempDir: File? = null,
+) : ViewModel() {
+
+  private val _rawScriptText = MutableStateFlow(DEFAULT_SAMPLE_SCRIPT)
+  val rawScriptText: StateFlow<String> = _rawScriptText.asStateFlow()
+
+  private val _parseMode = MutableStateFlow(ParseMode.SPEAKER_TAGS)
+  val parseMode: StateFlow<ParseMode> = _parseMode.asStateFlow()
+
+  private val _availableVoices = MutableStateFlow(ModelDefaults.builtInPresetVoices)
+  val availableVoices: StateFlow<List<VoiceProfile>> = _availableVoices.asStateFlow()
+
+  private val _speakerToVoiceMap = MutableStateFlow<Map<String, String>>(emptyMap())
+  val speakerToVoiceMap: StateFlow<Map<String, String>> = _speakerToVoiceMap.asStateFlow()
+
+  private val _isParsing = MutableStateFlow(false)
+  val isParsing: StateFlow<Boolean> = _isParsing.asStateFlow()
+
+  private val _customPresets = MutableStateFlow<List<VoicePreset>>(emptyList())
+  val allPresets: StateFlow<List<VoicePreset>> =
+    combine(_customPresets) { customLists ->
+      ModelDefaults.builtInCharacterPresets + customLists[0]
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = ModelDefaults.builtInCharacterPresets,
+    )
+
+  private val _selectedPresetId = MutableStateFlow<String?>(null)
+  val selectedPresetId: StateFlow<String?> = _selectedPresetId.asStateFlow()
+
+  private val _selectedSegmentId = MutableStateFlow<String?>(null)
+  val selectedSegmentId: StateFlow<String?> = _selectedSegmentId.asStateFlow()
+
+  private val _isExporting = MutableStateFlow(false)
+  val isExporting: StateFlow<Boolean> = _isExporting.asStateFlow()
+
+  private val _exportEvents = MutableSharedFlow<ExportUiEvent>(extraBufferCapacity = 4)
+  val exportEvents: SharedFlow<ExportUiEvent> = _exportEvents.asSharedFlow()
+
+  val segments: StateFlow<List<TextSegment>> = playbackController.segments
+  val playbackState: StateFlow<PlaybackState> = playbackController.playbackState
+  val cacheStats: StateFlow<CacheStats> = playbackController.cacheStats
+
+  private var currentProviderConfigs: List<ApiProviderConfig> = emptyList()
+  private val _workspaceInitialized = MutableStateFlow(false)
+
+  init {
+    observeCustomPresets()
+    restoreWorkspaceAndStartAutoSave()
+    viewModelScope.launch {
+      playbackController.refreshCacheStats()
+    }
+  }
+
+  private fun observeCustomPresets() {
+    val repo = voicePresetRepository ?: return
+    viewModelScope.launch {
+      repo.customPresetsFlow.collectLatest { custom ->
+        _customPresets.value = custom
+      }
+    }
+  }
+
+  private fun restoreWorkspaceAndStartAutoSave() {
+    viewModelScope.launch {
+      val snapshot =
+        withContext(Dispatchers.IO) {
+          runCatching { workspaceAutoSaveRepository?.loadLatestSnapshot() }.getOrNull()
+        }
+
+      if (snapshot != null && (snapshot.rawScriptText.isNotBlank() || snapshot.segments.isNotEmpty())) {
+        val restoredMode =
+          ParseMode.entries.firstOrNull { it.name == snapshot.parseModeName }
+            ?: ParseMode.SPEAKER_TAGS
+        val validatedSegments =
+          withContext(Dispatchers.IO) {
+            snapshot.segments.mapIndexed { idx, seg ->
+              val path = seg.cachedAudioPath
+              val hasValidFile = !path.isNullOrBlank() && File(path).exists()
+              val normalizedStatus =
+                when {
+                  !hasValidFile -> SegmentStatus.PENDING
+                  seg.status == SegmentStatus.PLAYING || seg.status == SegmentStatus.GENERATING ->
+                    SegmentStatus.READY
+                  else -> seg.status
+                }
+              seg.copy(
+                index = idx,
+                cachedAudioPath = if (hasValidFile) path else null,
+                status = normalizedStatus,
+                errorMessage = null,
+              )
+            }
+          }
+
+        _rawScriptText.value = snapshot.rawScriptText
+        _parseMode.value = restoredMode
+        _speakerToVoiceMap.value = snapshot.speakerToVoiceMap
+        _selectedPresetId.value = snapshot.selectedPresetId
+        playbackController.updateSegments(validatedSegments)
+        _selectedSegmentId.value =
+          snapshot.selectedSegmentId
+            ?.takeIf { id -> validatedSegments.any { it.id == id } }
+            ?: validatedSegments.firstOrNull()?.id
+      } else {
+        performParseInternal()
+      }
+
+      _workspaceInitialized.value = true
+
+      if (workspaceAutoSaveRepository != null) {
+        val stateFlowBundle =
+          combine(
+            _rawScriptText,
+            _parseMode,
+            segments,
+            _speakerToVoiceMap,
+            _selectedPresetId,
+          ) { raw, mode, segList, speakerMap, presetId ->
+            WorkspaceSnapshot(
+              rawScriptText = raw,
+              parseModeName = mode.name,
+              segments = segList,
+              speakerToVoiceMap = speakerMap,
+              selectedPresetId = presetId,
+            )
+          }
+
+        combine(stateFlowBundle, _selectedSegmentId) { base, selSegId ->
+          base.copy(selectedSegmentId = selSegId)
+        }
+          .debounce(350L)
+          .collectLatest { snap ->
+            if (_workspaceInitialized.value) {
+              withContext(Dispatchers.IO) {
+                runCatching { workspaceAutoSaveRepository.saveSnapshot(snap) }
+              }
+            }
+          }
+      }
+    }
+  }
+
+  fun refreshVoicesAndProviders(configs: List<ApiProviderConfig>) {
+    currentProviderConfigs = configs
+    viewModelScope.launch {
+      val voices =
+        withContext(Dispatchers.IO) {
+          runCatching { ttsRouter.getAllAvailableVoices(configs) }
+            .getOrDefault(ModelDefaults.builtInPresetVoices)
+            .ifEmpty { ModelDefaults.builtInPresetVoices }
+        }
+      _availableVoices.value = voices
+      playbackController.updateVoiceAndProviderContext(voices, configs)
+    }
+  }
+
+  fun onScriptTextChanged(text: String) {
+    _rawScriptText.value = text
+  }
+
+  fun onParseModeSelected(mode: ParseMode) {
+    if (_parseMode.value != mode) {
+      _parseMode.value = mode
+    }
+  }
+
+  fun loadSampleScript() {
+    _rawScriptText.value = DEFAULT_SAMPLE_SCRIPT
+    _parseMode.value = ParseMode.SPEAKER_TAGS
+    parseText()
+  }
+
+  fun clearScript() {
+    playbackController.stop()
+    _rawScriptText.value = ""
+    _speakerToVoiceMap.value = emptyMap()
+    _selectedSegmentId.value = null
+    _selectedPresetId.value = null
+    playbackController.updateSegments(emptyList())
+  }
+
+  fun parseText() {
+    viewModelScope.launch {
+      performParseInternal()
+    }
+  }
+
+  private suspend fun performParseInternal() {
+    val raw = _rawScriptText.value
+    val mode = _parseMode.value
+    val voices = _availableVoices.value
+    val explicitMap = _speakerToVoiceMap.value
+    val existing = segments.value
+
+    _isParsing.value = true
+    val parsed =
+      withContext(Dispatchers.Default) {
+        ScriptParser.parsePreservingCache(
+          rawText = raw,
+          existingSegments = existing,
+          mode = mode,
+          availableVoices = voices,
+          explicitSpeakerMap = explicitMap,
+        )
+      }
+    _speakerToVoiceMap.value = parsed.speakerToVoiceMap
+    playbackController.updateSegments(parsed.segments)
+    _selectedSegmentId.value =
+      _selectedSegmentId.value
+        ?.takeIf { id -> parsed.segments.any { it.id == id } }
+        ?: parsed.segments.firstOrNull()?.id
+    _isParsing.value = false
+  }
+
+  fun selectSegment(segmentId: String) {
+    _selectedSegmentId.value = segmentId
+  }
+
+  fun applyPresetToSelectedSegment(preset: VoicePreset) {
+    val list = segments.value
+    val target =
+      list.firstOrNull { it.id == _selectedSegmentId.value }
+        ?: list.firstOrNull()
+        ?: return
+
+    _selectedSegmentId.value = target.id
+    _selectedPresetId.value = preset.id
+
+    val resolvedVoiceId =
+      ModelDefaults.resolveBestVoiceForPreset(
+        preset = preset,
+        availableVoices = _availableVoices.value,
+        fallbackVoiceId = target.voiceProfileId,
+      )
+
+    if (target.speakerLabel.isNotBlank()) {
+      _speakerToVoiceMap.value =
+        _speakerToVoiceMap.value.toMutableMap().apply {
+          put(target.speakerLabel, resolvedVoiceId)
+        }
+    }
+
+    val updated =
+      SegmentEditor.updateSegment(
+        segments = list,
+        segmentId = target.id,
+        voiceProfileId = resolvedVoiceId,
+        pitchOverride = preset.pitch,
+        rateOverride = preset.rate,
+      )
+    playbackController.updateSegments(updated)
+  }
+
+  fun saveCustomPreset(name: String) {
+    val cleanName = name.trim()
+    if (cleanName.isEmpty()) return
+
+    val target =
+      segments.value.firstOrNull { it.id == _selectedSegmentId.value }
+        ?: segments.value.firstOrNull()
+        ?: return
+    val voice = _availableVoices.value.firstOrNull { it.id == target.voiceProfileId }
+    val pitch = target.pitchOverride ?: voice?.pitch ?: VoiceProfile.DEFAULT_PITCH
+    val rate = target.rateOverride ?: voice?.rate ?: VoiceProfile.DEFAULT_RATE
+
+    val preset =
+      VoicePreset(
+        id = "custom_${System.currentTimeMillis()}",
+        name = cleanName,
+        subtitle = String.format(Locale.US, "P %.2fx • S %.2fx", pitch, rate),
+        pitch = pitch,
+        rate = rate,
+        preferredVoiceProfileId = target.voiceProfileId,
+        isBuiltIn = false,
+      )
+
+    _selectedPresetId.value = preset.id
+    if (voicePresetRepository != null) {
+      viewModelScope.launch {
+        voicePresetRepository.addOrUpdatePreset(preset)
+      }
+    } else {
+      _customPresets.value = _customPresets.value + preset
+    }
+  }
+
+  fun deleteCustomPreset(presetId: String) {
+    if (_selectedPresetId.value == presetId) {
+      _selectedPresetId.value = null
+    }
+    if (voicePresetRepository != null) {
+      viewModelScope.launch {
+        voicePresetRepository.deletePreset(presetId)
+      }
+    } else {
+      _customPresets.value = _customPresets.value.filterNot { it.id == presetId }
+    }
+  }
+
+  fun updateSegmentText(segmentId: String, newText: String) {
+    _selectedSegmentId.value = segmentId
+    val updated = SegmentEditor.updateSegment(segments.value, segmentId = segmentId, text = newText)
+    playbackController.updateSegments(updated)
+  }
+
+  fun updateSegmentVoice(segmentId: String, voiceProfileId: String) {
+    _selectedSegmentId.value = segmentId
+    val target = segments.value.firstOrNull { it.id == segmentId }
+    if (target != null && target.speakerLabel.isNotBlank()) {
+      _speakerToVoiceMap.value =
+        _speakerToVoiceMap.value.toMutableMap().apply {
+          put(target.speakerLabel, voiceProfileId)
+        }
+    }
+    val updated =
+      SegmentEditor.updateSegment(
+        segments = segments.value,
+        segmentId = segmentId,
+        voiceProfileId = voiceProfileId,
+      )
+    playbackController.updateSegments(updated)
+  }
+
+  fun updateSegmentPitch(segmentId: String, pitch: Float) {
+    _selectedSegmentId.value = segmentId
+    _selectedPresetId.value = null
+    val updated =
+      SegmentEditor.updateSegment(
+        segments = segments.value,
+        segmentId = segmentId,
+        pitchOverride = pitch,
+      )
+    playbackController.updateSegments(updated)
+  }
+
+  fun updateSegmentRate(segmentId: String, rate: Float) {
+    _selectedSegmentId.value = segmentId
+    _selectedPresetId.value = null
+    val updated =
+      SegmentEditor.updateSegment(
+        segments = segments.value,
+        segmentId = segmentId,
+        rateOverride = rate,
+      )
+    playbackController.updateSegments(updated)
+  }
+
+  fun updateSegmentPause(segmentId: String, pauseAfterMs: Int) {
+    _selectedSegmentId.value = segmentId
+    val updated =
+      SegmentEditor.updateSegment(
+        segments = segments.value,
+        segmentId = segmentId,
+        pauseAfterMs = pauseAfterMs,
+      )
+    playbackController.updateSegments(updated)
+  }
+
+  fun splitSegment(index: Int) {
+    val updated = SegmentEditor.splitSegment(segments.value, index = index)
+    playbackController.updateSegments(updated)
+  }
+
+  fun mergeSegmentWithNext(index: Int) {
+    val updated = SegmentEditor.mergeWithNext(segments.value, firstIndex = index)
+    playbackController.updateSegments(updated)
+  }
+
+  fun removeSegment(index: Int) {
+    val updated = SegmentEditor.removeSegment(segments.value, index = index)
+    playbackController.updateSegments(updated)
+    if (_selectedSegmentId.value != null && updated.none { it.id == _selectedSegmentId.value }) {
+      _selectedSegmentId.value = updated.firstOrNull()?.id
+    }
+  }
+
+  fun playFromSegment(index: Int) {
+    segments.value.getOrNull(index)?.let { _selectedSegmentId.value = it.id }
+    playbackController.play(startIndex = index)
+  }
+
+  fun togglePlayPause() {
+    playbackController.togglePlayPause()
+  }
+
+  fun stopPlayback() {
+    playbackController.stop()
+  }
+
+  fun skipNext() {
+    playbackController.skipNext()
+  }
+
+  fun skipPrevious() {
+    playbackController.skipPrevious()
+  }
+
+  fun downloadSegment(segmentId: String) {
+    if (_isExporting.value) return
+    val segment = segments.value.firstOrNull { it.id == segmentId } ?: return
+    _selectedSegmentId.value = segmentId
+
+    viewModelScope.launch {
+      _isExporting.value = true
+      val tempDir = resolveExportTempDir()
+      val tempFile = File(tempDir, "vox_seg_${segment.index + 1}_${System.currentTimeMillis()}.wav")
+      try {
+        when (val result = playbackController.exportSingleSegment(segmentId, tempFile)) {
+          is AudioExportResult.Success -> {
+            val outFile = File(result.outputFilePath)
+            val speakerPart =
+              segment.speakerLabel.ifBlank { "segment" }.replace(Regex("[^A-Za-z0-9]+"), "_")
+            val baseName = "voxscript_${segment.index + 1}_$speakerPart"
+            publishExportFile(
+              sourceFile = outFile,
+              baseName = baseName,
+              mimeType = result.mimeType,
+              successPrefix = "Segment #${segment.index + 1} saved",
+            )
+          }
+          is AudioExportResult.Unavailable -> _exportEvents.tryEmit(ExportUiEvent.Error(result.reason))
+          is AudioExportResult.Failure -> _exportEvents.tryEmit(ExportUiEvent.Error(result.message))
+        }
+      } finally {
+        tempFile.delete()
+        _isExporting.value = false
+      }
+    }
+  }
+
+  fun exportFullScript() {
+    if (_isExporting.value || segments.value.isEmpty()) return
+
+    viewModelScope.launch {
+      _isExporting.value = true
+      val tempDir = resolveExportTempDir()
+      val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+      val tempFile = File(tempDir, "voxscript_mix_$stamp.wav")
+      try {
+        when (val result = playbackController.exportFullScript(tempFile)) {
+          is AudioExportResult.Success -> {
+            val outFile = File(result.outputFilePath)
+            publishExportFile(
+              sourceFile = outFile,
+              baseName = "voxscript_mix_$stamp",
+              mimeType = result.mimeType,
+              successPrefix = "Mix (${result.segmentCount} segments) exported",
+            )
+          }
+          is AudioExportResult.Unavailable -> _exportEvents.tryEmit(ExportUiEvent.Error(result.reason))
+          is AudioExportResult.Failure -> _exportEvents.tryEmit(ExportUiEvent.Error(result.message))
+        }
+      } finally {
+        tempFile.delete()
+        _isExporting.value = false
+      }
+    }
+  }
+
+  private suspend fun publishExportFile(
+    sourceFile: File,
+    baseName: String,
+    mimeType: String,
+    successPrefix: String,
+  ) {
+    val downloader = audioDownloadManager
+    if (downloader == null) {
+      _exportEvents.tryEmit(
+        ExportUiEvent.Success(
+          saved = null,
+          message = "$successPrefix (${sourceFile.name})",
+        )
+      )
+      return
+    }
+
+    val savedResult = downloader.saveToPublicDownloads(sourceFile, baseName, mimeType)
+    savedResult
+      .onSuccess { saved ->
+        _exportEvents.tryEmit(
+          ExportUiEvent.Success(
+            saved = saved,
+            message = "$successPrefix: ${saved.locationLabel}",
+          )
+        )
+      }
+      .onFailure { err ->
+        _exportEvents.tryEmit(
+          ExportUiEvent.Error(err.localizedMessage ?: "Failed to save exported audio.")
+        )
+      }
+  }
+
+  private fun resolveExportTempDir(): File {
+    val dir = exportTempDir ?: File(System.getProperty("java.io.tmpdir"), "voxscript_exports")
+    if (!dir.exists()) dir.mkdirs()
+    return dir
+  }
+
+  fun refreshCacheStats() {
+    viewModelScope.launch {
+      playbackController.refreshCacheStats()
+    }
+  }
+
+  class Factory(
+    private val playbackController: SequentialPlaybackController,
+    private val ttsRouter: TtsRouter,
+    private val voicePresetRepository: VoicePresetRepository? = null,
+    private val workspaceAutoSaveRepository: WorkspaceAutoSaveRepository? = null,
+    private val audioDownloadManager: AudioDownloadManager? = null,
+    private val exportTempDir: File? = null,
+  ) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      return EditorViewModel(
+        playbackController = playbackController,
+        ttsRouter = ttsRouter,
+        voicePresetRepository = voicePresetRepository,
+        workspaceAutoSaveRepository = workspaceAutoSaveRepository,
+        audioDownloadManager = audioDownloadManager,
+        exportTempDir = exportTempDir,
+      ) as T
+    }
+  }
+
+  companion object {
+    val DEFAULT_SAMPLE_SCRIPT =
+      """
+      [Narrator]: Welcome to VoxScript, your free multi-voice text-to-speech studio.
+      [Voice 2]: Each speaker tag automatically maps to a voice with custom pitch, speed, and pauses.
+      [বাংলা]: বাংলা ও ইংরেজি ভয়েস সহজেই একসাথে ব্যবহার করুন।
+      """.trimIndent()
+  }
+}
