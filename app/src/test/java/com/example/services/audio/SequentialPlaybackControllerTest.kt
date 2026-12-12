@@ -1,10 +1,12 @@
 package com.example.services.audio
 
+import com.example.models.ApiProviderConfig
 import com.example.models.SegmentStatus
 import com.example.models.TextSegment
 import com.example.models.VoiceProfile
 import com.example.services.tts.ProviderTestResult
 import com.example.services.tts.TtsEngineConstants
+import com.example.services.tts.TtsErrorType
 import com.example.services.tts.TtsProvider
 import com.example.services.tts.TtsRouter
 import com.example.services.tts.TtsSynthesisResult
@@ -145,4 +147,153 @@ class SequentialPlaybackControllerTest {
     assertEquals(0, exportHook.captured[0].segmentIndex)
     assertEquals(1, exportHook.captured[1].segmentIndex)
   }
+
+  @Test
+  fun `routes each character preset to its own dedicated API and surfaces non-fatal Bangla fallback on failure`() =
+    runBlocking {
+      val cacheRoot = Files.createTempDirectory("vox_char_routing_test").toFile().apply { deleteOnExit() }
+      val cacheManager = CacheManager(cacheRoot)
+      val deviceSynthLanguages = mutableListOf<String>()
+      val deviceProvider =
+        object : TtsProvider {
+          override val providerId: String = TtsEngineConstants.BUILT_IN_PROVIDER_ID
+          override val displayName: String = "Device"
+
+          override suspend fun synthesizeToAudioOrSpeak(
+            text: String,
+            voiceProfile: VoiceProfile,
+            pitch: Float,
+            rate: Float,
+            outputFile: File?,
+          ): TtsSynthesisResult {
+            deviceSynthLanguages.add(voiceProfile.languageCode)
+            val file = outputFile ?: File.createTempFile("dev_fb_", ".wav")
+            file.parentFile?.mkdirs()
+            file.writeBytes(WavAudioTools.encodePcmToWavBytes(ShortArray(400) { 800 }, 16_000, 1))
+            return TtsSynthesisResult.AudioFile(file.absolutePath, providerId, "audio/wav")
+          }
+
+          override suspend fun getAvailableVoices(): List<VoiceProfile> = ModelDefaults.builtInPresetVoices
+          override suspend fun testConnection(): ProviderTestResult = ProviderTestResult(true, providerId, 1L, "OK")
+          override fun stop() = Unit
+          override fun dispose() = Unit
+        }
+
+      val maleCalls = mutableListOf<String>()
+      val malePreset =
+        ModelDefaults.builtInCharacterPresets.first { it.id == "preset_male_deep" }.copy(
+          preferredModelName = "bn-male-model",
+          preferredLanguageCode = "bn-BD",
+          dedicatedApiConfig =
+            ApiProviderConfig(
+              id = "api_male",
+              name = "Male API",
+              baseUrl = "https://male.example.com",
+              defaultModel = "bn-male-model",
+            ),
+          lockVoiceAndApi = true,
+        )
+      val femalePreset =
+        ModelDefaults.builtInCharacterPresets.first { it.id == "preset_female_soft" }.copy(
+          preferredModelName = "bn-female-model",
+          preferredLanguageCode = "bn-BD",
+          dedicatedApiConfig =
+            ApiProviderConfig(
+              id = "api_female_down",
+              name = "Female Offline API",
+              baseUrl = "https://female-down.example.com",
+              defaultModel = "bn-female-model",
+            ),
+          lockVoiceAndApi = true,
+        )
+
+      val router =
+        TtsRouter(
+          builtInProvider = deviceProvider,
+          customProviderFactory = { cfg ->
+            object : TtsProvider {
+              override val providerId: String = cfg.id
+              override val displayName: String = cfg.name
+              override suspend fun synthesizeToAudioOrSpeak(
+                text: String,
+                voiceProfile: VoiceProfile,
+                pitch: Float,
+                rate: Float,
+                outputFile: File?,
+              ): TtsSynthesisResult {
+                return if (cfg.id == "api_male") {
+                  maleCalls.add(voiceProfile.remoteVoiceId.orEmpty())
+                  val file = outputFile ?: File.createTempFile("male_api_", ".wav")
+                  file.parentFile?.mkdirs()
+                  file.writeBytes(WavAudioTools.encodePcmToWavBytes(ShortArray(400) { 1200 }, 16_000, 1))
+                  TtsSynthesisResult.AudioFile(file.absolutePath, providerId, "audio/wav")
+                } else {
+                  TtsSynthesisResult.Failure(TtsErrorType.NETWORK, "Host unreachable")
+                }
+              }
+
+              override suspend fun getAvailableVoices(): List<VoiceProfile> = emptyList()
+              override suspend fun testConnection(): ProviderTestResult = ProviderTestResult(false, cfg.id, 1L, "Down")
+              override fun stop() = Unit
+              override fun dispose() = Unit
+            }
+          },
+        )
+
+      val player = FakeAudioPlayer()
+      val controller =
+        SequentialPlaybackController(
+          ttsRouter = router,
+          cacheManager = cacheManager,
+          audioPlayer = player,
+          scope = kotlinx.coroutines.CoroutineScope(Dispatchers.Default),
+          enableSingleLookaheadPrefetch = false,
+        )
+
+      controller.updateVoiceAndProviderContext(
+        voices = ModelDefaults.builtInPresetVoices,
+        providers = emptyList(),
+        presets = listOf(malePreset, femalePreset),
+      )
+
+      val s1 =
+        TextSegment(
+          id = "seg_male",
+          index = 0,
+          speakerLabel = "Male",
+          text = "নমস্কার বন্ধু",
+          voiceProfileId = ModelDefaults.dedicatedVoiceProfileId(malePreset.id),
+          pauseAfterMs = 0,
+          appliedPresetId = malePreset.id,
+          appliedPresetName = malePreset.name,
+        )
+      val s2 =
+        TextSegment(
+          id = "seg_female",
+          index = 1,
+          speakerLabel = "Female",
+          text = "কেমন আছেন?",
+          voiceProfileId = ModelDefaults.dedicatedVoiceProfileId(femalePreset.id),
+          pauseAfterMs = 0,
+          appliedPresetId = femalePreset.id,
+          appliedPresetName = femalePreset.name,
+        )
+      controller.updateSegments(listOf(s1, s2))
+
+      controller.play(0)
+      var guard = 0
+      while ((controller.playbackState.value.isPlaying || controller.playbackState.value.isGenerating || controller.segments.value.any { it.status != SegmentStatus.COMPLETED }) && guard < 120) {
+        delay(20L)
+        guard++
+      }
+
+      assertEquals(listOf("bn-male-model"), maleCalls)
+      assertEquals(listOf("bn-BD"), deviceSynthLanguages)
+      val resultSegments = controller.segments.value
+      assertEquals(SegmentStatus.COMPLETED, resultSegments[0].status)
+      assertEquals(null, resultSegments[0].fallbackStatusMessage)
+      assertEquals(SegmentStatus.COMPLETED, resultSegments[1].status)
+      assertTrue(resultSegments[1].fallbackStatusMessage?.contains("bn-BD") == true)
+      assertEquals(2, player.playedPaths.size)
+    }
 }

@@ -16,6 +16,7 @@ import com.example.services.audio.AudioExportResult
 import com.example.services.audio.CacheStats
 import com.example.services.audio.SavedExportResult
 import com.example.services.audio.SequentialPlaybackController
+import com.example.services.tts.ProviderTestResult
 import com.example.services.tts.TtsRouter
 import com.example.services.tts.VoicePresetRepository
 import com.example.services.tts.WorkspaceAutoSaveRepository
@@ -115,6 +116,7 @@ class EditorViewModel(
   val cacheStats: StateFlow<CacheStats> = playbackController.cacheStats
 
   private val _manualSpeakerVoiceOverrides = MutableStateFlow<Map<String, String>>(emptyMap())
+  private var rawDiscoveredVoices: List<VoiceProfile> = ModelDefaults.builtInPresetVoices
   private var currentProviderConfigs: List<ApiProviderConfig> = emptyList()
   private val _workspaceInitialized = MutableStateFlow(false)
 
@@ -132,9 +134,20 @@ class EditorViewModel(
       repo.customPresetsFlow.collectLatest { saved ->
         _savedPresets.value = saved
         val merged = ModelDefaults.mergePresets(ModelDefaults.builtInCharacterPresets, saved)
+        syncVoicesAndControllerContext(merged)
         reconcileSegmentsWithVoicesAndPresets(_availableVoices.value, merged)
       }
     }
+  }
+
+  private fun syncVoicesAndControllerContext(presets: List<VoicePreset> = allPresets.value) {
+    val mergedVoices = ModelDefaults.mergeVoicesWithPresetDedicatedProfiles(rawDiscoveredVoices, presets)
+    _availableVoices.value = mergedVoices
+    playbackController.updateVoiceAndProviderContext(
+      voices = mergedVoices,
+      providers = currentProviderConfigs,
+      presets = presets,
+    )
   }
 
   private fun restoreWorkspaceAndStartAutoSave() {
@@ -226,9 +239,10 @@ class EditorViewModel(
             .getOrDefault(ModelDefaults.builtInPresetVoices)
             .ifEmpty { ModelDefaults.builtInPresetVoices }
         }
-      _availableVoices.value = voices
-      playbackController.updateVoiceAndProviderContext(voices, configs)
-      reconcileSegmentsWithVoicesAndPresets(voices, allPresets.value)
+      rawDiscoveredVoices = voices
+      val currentPresets = allPresets.value
+      syncVoicesAndControllerContext(currentPresets)
+      reconcileSegmentsWithVoicesAndPresets(_availableVoices.value, currentPresets)
     }
   }
 
@@ -251,7 +265,40 @@ class EditorViewModel(
         val textLangHint =
           if (VoiceMapper.containsSignificantBengali(seg.text)) "bn-BD" else null
 
+        val targetDedicatedId =
+          linkedPreset?.dedicatedApiConfig
+            ?.takeIf { it.baseUrl.isNotBlank() }
+            ?.let { ModelDefaults.dedicatedVoiceProfileId(linkedPreset.id) }
+
         when {
+          // If linked preset has a dedicated API and lockVoiceAndApi, bind to its dedicated profile
+          linkedPreset != null &&
+            linkedPreset.lockVoiceAndApi &&
+            targetDedicatedId != null &&
+            seg.voiceProfileId != targetDedicatedId -> {
+            anyChanged = true
+            val resolved =
+              ModelDefaults.resolveVoiceAndParamsForPreset(
+                preset = linkedPreset,
+                availableVoices = voices,
+                fallbackVoiceId = seg.voiceProfileId,
+                preferredLanguageHint = textLangHint,
+              )
+            if (seg.speakerLabel.isNotBlank()) {
+              updatedMap[seg.speakerLabel] = resolved.voiceProfileId
+            }
+            seg.copy(
+              voiceProfileId = resolved.voiceProfileId,
+              pitchOverride = resolved.pitch,
+              rateOverride = resolved.rate,
+              pauseAfterMs = linkedPreset.pauseMs ?: seg.pauseAfterMs,
+              appliedPresetName = linkedPreset.name,
+              cachedAudioPath = null,
+              fallbackStatusMessage = null,
+              status = if (seg.status == SegmentStatus.ERROR) SegmentStatus.PENDING else seg.status,
+              errorMessage = null,
+            )
+          }
           // If linked preset now points to a different explicit preferred voice ID that is available, adopt it
           linkedPreset != null &&
             !linkedPreset.preferredVoiceProfileId.isNullOrBlank() &&
@@ -272,7 +319,10 @@ class EditorViewModel(
               voiceProfileId = resolved.voiceProfileId,
               pitchOverride = resolved.pitch,
               rateOverride = resolved.rate,
+              pauseAfterMs = linkedPreset.pauseMs ?: seg.pauseAfterMs,
+              appliedPresetName = linkedPreset.name,
               cachedAudioPath = null,
+              fallbackStatusMessage = null,
               status = if (seg.status == SegmentStatus.ERROR) SegmentStatus.PENDING else seg.status,
               errorMessage = null,
             )
@@ -404,12 +454,34 @@ class EditorViewModel(
       playbackController.stop()
     }
 
+    val mergedVoices =
+      ModelDefaults.mergeVoicesWithPresetDedicatedProfiles(
+        baseVoices = _availableVoices.value,
+        presets = listOf(preset),
+      ).let { candidateList ->
+        val dedicated = ModelDefaults.buildDedicatedVoiceProfile(preset)
+        if (dedicated != null && candidateList.none { it.id == dedicated.id }) {
+          candidateList + dedicated
+        } else {
+          candidateList
+        }
+      }
+    _availableVoices.value = mergedVoices
+    val effectivePresets =
+      allPresets.value.map { if (it.id == preset.id) preset else it }
+        .let { list -> if (list.any { it.id == preset.id }) list else list + preset }
+    playbackController.updateVoiceAndProviderContext(
+      voices = mergedVoices,
+      providers = currentProviderConfigs,
+      presets = effectivePresets,
+    )
+
     val textLangHint =
       if (VoiceMapper.containsSignificantBengali(target.text)) "bn-BD" else null
     val resolved =
       ModelDefaults.resolveVoiceAndParamsForPreset(
         preset = preset,
-        availableVoices = _availableVoices.value,
+        availableVoices = mergedVoices,
         fallbackVoiceId = target.voiceProfileId,
         preferredLanguageHint = textLangHint,
       )
@@ -440,12 +512,15 @@ class EditorViewModel(
       )
     playbackController.updateSegments(updated)
     val matchedVoiceName =
-      _availableVoices.value.firstOrNull { it.id == resolved.voiceProfileId }?.name
+      mergedVoices.firstOrNull { it.id == resolved.voiceProfileId }?.name
     val statusMsg =
-      if (resolved.matchedSpecializedVoice && matchedVoiceName != null) {
-        "${preset.name} preset → ${matchedVoiceName.substringBefore(" •")}"
-      } else {
-        "${preset.name} preset applied to #${target.index + 1}"
+      when {
+        preset.dedicatedApiConfig != null && preset.dedicatedApiConfig.baseUrl.isNotBlank() ->
+          "${preset.name} (${if (preset.lockVoiceAndApi) "Locked API" else "API"}) → ${preset.dedicatedApiConfig.name}"
+        resolved.matchedSpecializedVoice && matchedVoiceName != null ->
+          "${preset.name} preset → ${matchedVoiceName.substringBefore(" •")}"
+        else ->
+          "${preset.name} preset applied to #${target.index + 1}"
       }
     playbackController.updateIdleStatusMessage(statusMsg)
   }
@@ -488,25 +563,191 @@ class EditorViewModel(
         isBuiltIn = false,
       )
 
-    _selectedPresetId.value = preset.id
+    val sanitized =
+      preset.copy(
+        dedicatedApiConfig =
+          preset.dedicatedApiConfig
+            ?.takeIf { it.baseUrl.isNotBlank() }
+            ?.let(ModelDefaults::sanitize),
+        lockVoiceAndApi = true,
+      )
+    _selectedPresetId.value = sanitized.id
     val updated =
       SegmentEditor.updateSegment(
         segments = list,
         segmentId = target.id,
-        appliedPresetId = preset.id,
-        appliedPresetName = preset.name,
+        appliedPresetId = sanitized.id,
+        appliedPresetName = sanitized.name,
         appliedPresetIsCustom = true,
       )
     playbackController.updateSegments(updated)
 
     if (voicePresetRepository != null) {
       viewModelScope.launch {
-        voicePresetRepository.addOrUpdatePreset(preset)
+        voicePresetRepository.addOrUpdatePreset(sanitized)
       }
     } else {
-      _savedPresets.value = _savedPresets.value + preset
+      val nextSaved = _savedPresets.value + sanitized
+      _savedPresets.value = nextSaved
+      syncVoicesAndControllerContext(ModelDefaults.mergePresets(savedPresets = nextSaved))
     }
     playbackController.updateIdleStatusMessage("Saved custom preset \"$cleanName\"")
+  }
+
+  /**
+   * Saves edited settings (name, pitch, rate, pause, locked voice/API, and optional dedicated HTTP API)
+   * for any built-in or custom Character Preset and refreshes matching segments cleanly.
+   */
+  fun savePresetConfiguration(
+    updatedPreset: VoicePreset,
+    applyToActiveSegment: Boolean = false,
+  ) {
+    val cleanName = updatedPreset.name.trim().ifEmpty { "Character" }
+    val cleanDedicatedApi =
+      updatedPreset.dedicatedApiConfig
+        ?.takeIf { it.baseUrl.isNotBlank() }
+        ?.let(ModelDefaults::sanitize)
+    val sanitizedPreset =
+      updatedPreset.copy(
+        name = cleanName,
+        pitch = ModelDefaults.clampPitch(updatedPreset.pitch),
+        rate = ModelDefaults.clampRate(updatedPreset.rate),
+        pauseMs = updatedPreset.pauseMs?.let(ModelDefaults::clampPauseMs),
+        dedicatedApiConfig = cleanDedicatedApi,
+        preferredVoiceProfileId =
+          if (cleanDedicatedApi != null) {
+            ModelDefaults.dedicatedVoiceProfileId(updatedPreset.id)
+          } else {
+            updatedPreset.preferredVoiceProfileId?.takeIf { it.isNotBlank() }
+          },
+        preferredProviderId =
+          if (cleanDedicatedApi != null) {
+            cleanDedicatedApi.id
+          } else {
+            updatedPreset.preferredProviderId?.takeIf { it.isNotBlank() }
+          },
+        preferredModelName =
+          updatedPreset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cleanDedicatedApi?.defaultModel?.takeIf { it.isNotBlank() },
+      )
+
+    if (playbackState.value.isPaused) {
+      playbackController.stop()
+    }
+
+    val nextSaved =
+      _savedPresets.value
+        .filterNot { it.id == sanitizedPreset.id }
+        .plus(sanitizedPreset)
+    _savedPresets.value = nextSaved
+    val mergedPresets = ModelDefaults.mergePresets(ModelDefaults.builtInCharacterPresets, nextSaved)
+    syncVoicesAndControllerContext(mergedPresets)
+
+    if (voicePresetRepository != null) {
+      viewModelScope.launch {
+        voicePresetRepository.addOrUpdatePreset(sanitizedPreset)
+      }
+    }
+
+    // Refresh any segments bound to this preset so edited voice/API/parameters apply cleanly
+    val currentVoices = _availableVoices.value
+    val activeSegId = _selectedSegmentId.value
+    val updatedSegments =
+      segments.value.map { seg ->
+        val shouldApply =
+          seg.appliedPresetId == sanitizedPreset.id ||
+            (applyToActiveSegment && seg.id == activeSegId)
+        if (!shouldApply) {
+          seg
+        } else {
+          val textLangHint =
+            if (VoiceMapper.containsSignificantBengali(seg.text)) "bn-BD" else null
+          val resolved =
+            ModelDefaults.resolveVoiceAndParamsForPreset(
+              preset = sanitizedPreset,
+              availableVoices = currentVoices,
+              fallbackVoiceId = seg.voiceProfileId,
+              preferredLanguageHint = textLangHint,
+            )
+          if (seg.speakerLabel.isNotBlank()) {
+            _speakerToVoiceMap.value =
+              _speakerToVoiceMap.value.toMutableMap().apply {
+                put(seg.speakerLabel, resolved.voiceProfileId)
+              }
+          }
+          seg.copy(
+            voiceProfileId = resolved.voiceProfileId,
+            pitchOverride = resolved.pitch,
+            rateOverride = resolved.rate,
+            pauseAfterMs = sanitizedPreset.pauseMs ?: seg.pauseAfterMs,
+            appliedPresetId = sanitizedPreset.id,
+            appliedPresetName = sanitizedPreset.name,
+            appliedPresetIsCustom = !sanitizedPreset.isBuiltIn,
+            cachedAudioPath = null,
+            fallbackStatusMessage = null,
+            errorMessage = null,
+            status = SegmentStatus.READY,
+          )
+        }
+      }
+    playbackController.updateSegments(updatedSegments)
+
+    val suffix =
+      if (cleanDedicatedApi != null) " (${cleanDedicatedApi.name})" else ""
+    playbackController.updateIdleStatusMessage("Saved ${sanitizedPreset.name}$suffix")
+  }
+
+  /** Restores a built-in Character Preset to its factory defaults by removing saved overrides. */
+  fun resetBuiltInPreset(presetId: String) {
+    val factoryPreset = ModelDefaults.builtInCharacterPresets.firstOrNull { it.id == presetId } ?: return
+    val nextSaved = _savedPresets.value.filterNot { it.id == presetId }
+    _savedPresets.value = nextSaved
+    val merged = ModelDefaults.mergePresets(ModelDefaults.builtInCharacterPresets, nextSaved)
+    syncVoicesAndControllerContext(merged)
+    if (voicePresetRepository != null) {
+      viewModelScope.launch {
+        voicePresetRepository.deletePreset(presetId)
+      }
+    }
+    val updatedSegments =
+      segments.value.map { seg ->
+        if (seg.appliedPresetId == presetId) {
+          val resolved =
+            ModelDefaults.resolveVoiceAndParamsForPreset(
+              preset = factoryPreset,
+              availableVoices = _availableVoices.value,
+              fallbackVoiceId = seg.voiceProfileId,
+            )
+          seg.copy(
+            voiceProfileId = resolved.voiceProfileId,
+            pitchOverride = resolved.pitch,
+            rateOverride = resolved.rate,
+            pauseAfterMs = factoryPreset.pauseMs ?: seg.pauseAfterMs,
+            appliedPresetName = factoryPreset.name,
+            cachedAudioPath = null,
+            fallbackStatusMessage = null,
+            errorMessage = null,
+            status = SegmentStatus.PENDING,
+          )
+        } else {
+          seg
+        }
+      }
+    playbackController.updateSegments(updatedSegments)
+    playbackController.updateIdleStatusMessage("Reset ${factoryPreset.name} to defaults")
+  }
+
+  fun testDedicatedPresetApi(
+    config: ApiProviderConfig,
+    onResult: (ProviderTestResult) -> Unit,
+  ) {
+    viewModelScope.launch {
+      val result =
+        withContext(Dispatchers.IO) {
+          ttsRouter.testCustomProvider(ModelDefaults.sanitize(config.copy(enabled = true)))
+        }
+      onResult(result)
+    }
   }
 
   fun deleteCustomPreset(presetId: String) {
@@ -527,7 +768,9 @@ class EditorViewModel(
         voicePresetRepository.deletePreset(presetId)
       }
     } else {
-      _savedPresets.value = _savedPresets.value.filterNot { it.id == presetId }
+      val remaining = _savedPresets.value.filterNot { it.id == presetId }
+      _savedPresets.value = remaining
+      syncVoicesAndControllerContext(ModelDefaults.mergePresets(savedPresets = remaining))
     }
   }
 

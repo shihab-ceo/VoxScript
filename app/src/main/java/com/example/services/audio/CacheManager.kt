@@ -38,7 +38,7 @@ class CacheManager(
 
   /**
    * Computes a deterministic SHA-256 cache key from normalized text, language,
-   * voice/provider identity, effective rate, and effective pitch.
+   * character profile, voice/provider/model identity, effective rate, and effective pitch.
    */
   fun computeCacheKey(
     text: String,
@@ -48,6 +48,7 @@ class CacheManager(
     remoteVoiceId: String?,
     rate: Float,
     pitch: Float,
+    characterProfileKey: String = "",
   ): String {
     val normalizedText = text.trim().replace(multiWhitespaceRegex, " ")
     val normalizedLang = languageCode.trim().lowercase(Locale.US)
@@ -63,6 +64,7 @@ class CacheManager(
           remoteVoiceId.orEmpty().trim(),
           clampedRate,
           clampedPitch,
+          characterProfileKey.trim(),
         )
         .joinToString(separator = "|")
 
@@ -75,7 +77,11 @@ class CacheManager(
     }
   }
 
-  fun computeCacheKey(segment: TextSegment, voiceProfile: VoiceProfile): String =
+  fun computeCacheKey(
+    segment: TextSegment,
+    voiceProfile: VoiceProfile,
+    characterProfileKey: String = segment.appliedPresetId.orEmpty(),
+  ): String =
     computeCacheKey(
       text = segment.text,
       languageCode = voiceProfile.languageCode,
@@ -84,6 +90,7 @@ class CacheManager(
       remoteVoiceId = voiceProfile.remoteVoiceId,
       rate = segment.rateOverride ?: voiceProfile.rate,
       pitch = segment.pitchOverride ?: voiceProfile.pitch,
+      characterProfileKey = characterProfileKey,
     )
 
   /** Returns an existing non-empty cached audio file for [cacheKey], or null if missing. */

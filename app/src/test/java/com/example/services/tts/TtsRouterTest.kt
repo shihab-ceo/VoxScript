@@ -177,4 +177,114 @@ class TtsRouterTest {
     assertFalse(directOutcome.usedFallback)
     assertEquals(listOf(TtsEngineConstants.BUILT_IN_PROVIDER_ID), directOutcome.attemptedProviders)
   }
+
+  @Test
+  fun `routes character preset to dedicatedProviderConfig and falls back to Bangla device voice on failure`() =
+    runBlocking {
+      val receivedFallbackProfiles = mutableListOf<VoiceProfile>()
+      val deviceProvider =
+        object : TtsProvider {
+          override val providerId: String = TtsEngineConstants.BUILT_IN_PROVIDER_ID
+          override val displayName: String = "Device"
+
+          override suspend fun synthesizeToAudioOrSpeak(
+            text: String,
+            voiceProfile: VoiceProfile,
+            pitch: Float,
+            rate: Float,
+            outputFile: File?,
+          ): TtsSynthesisResult {
+            receivedFallbackProfiles.add(voiceProfile)
+            return TtsSynthesisResult.SpokenDirectly(providerId)
+          }
+
+          override suspend fun getAvailableVoices(): List<VoiceProfile> =
+            listOf(ModelDefaults.defaultBengaliVoice, ModelDefaults.defaultEnglishVoice)
+
+          override suspend fun testConnection(): ProviderTestResult =
+            ProviderTestResult(true, providerId, 1L, "OK")
+
+          override fun stop() = Unit
+          override fun dispose() = Unit
+        }
+
+      val dedicatedMaleApi =
+        ApiProviderConfig(
+          id = "preset_cfg_male",
+          name = "Male Character API",
+          baseUrl = "https://male.tts.example",
+          defaultModel = "bn-male-neural",
+        )
+      val unreachableFemaleApi =
+        ApiProviderConfig(
+          id = "preset_cfg_female",
+          name = "Female Character API",
+          baseUrl = "https://female.tts.example",
+          defaultModel = "bn-female-neural",
+        )
+      val globalOtherConfig =
+        ApiProviderConfig(
+          id = "global_other",
+          name = "Global Unused",
+          baseUrl = "https://global.tts.example",
+          enabled = true,
+          priority = 1,
+        )
+
+      val maleProvider =
+        FakeTtsProvider(
+          "preset_cfg_male",
+          "Male Character API",
+          { TtsSynthesisResult.AudioFile("/tmp/male.mp3", "preset_cfg_male", "audio/mpeg") },
+        )
+      val femaleUnreachable =
+        FakeTtsProvider(
+          "preset_cfg_female",
+          "Female Character API",
+          { TtsSynthesisResult.Failure(TtsErrorType.NETWORK, "Host unreachable") },
+        )
+      val globalUnused =
+        FakeTtsProvider("global_other", "Global Unused", { error("Should not bypass dedicated API") })
+
+      val router =
+        TtsRouter(
+          builtInProvider = deviceProvider,
+          customProviderFactory = { cfg ->
+            when (cfg.id) {
+              "preset_cfg_male" -> maleProvider
+              "preset_cfg_female" -> femaleUnreachable
+              else -> globalUnused
+            }
+          },
+        )
+
+      val maleVoice =
+        VoiceProfile("preset_api_male", "Male • API", "bn-BD", "preset_cfg_male", "bn-male-neural", isBuiltIn = false)
+      val maleOutcome =
+        router.synthesizeWithFallback(
+          text = "নমস্কার",
+          voiceProfile = maleVoice,
+          providerConfigs = listOf(globalOtherConfig),
+          fallbackDeviceVoice = ModelDefaults.defaultBengaliVoice,
+          dedicatedProviderConfig = dedicatedMaleApi,
+        )
+      assertFalse(maleOutcome.usedFallback)
+      assertEquals(listOf("preset_cfg_male"), maleOutcome.attemptedProviders)
+      assertEquals(0, globalUnused.callCount)
+
+      val femaleVoice =
+        VoiceProfile("preset_api_female", "Female • API", "en-US", "preset_cfg_female", "bn-female-neural", isBuiltIn = false)
+      val femaleFallbackOutcome =
+        router.synthesizeWithFallback(
+          text = "স্বাগতম",
+          voiceProfile = femaleVoice,
+          providerConfigs = listOf(globalOtherConfig),
+          fallbackDeviceVoice = ModelDefaults.defaultBengaliVoice,
+          dedicatedProviderConfig = unreachableFemaleApi,
+        )
+      assertTrue(femaleFallbackOutcome.usedFallback)
+      assertEquals(listOf("preset_cfg_female", TtsEngineConstants.BUILT_IN_PROVIDER_ID), femaleFallbackOutcome.attemptedProviders)
+      assertEquals(ModelDefaults.defaultBengaliVoice.id, receivedFallbackProfiles.single().id)
+      assertEquals("bn-BD", receivedFallbackProfiles.single().languageCode)
+    }
 }

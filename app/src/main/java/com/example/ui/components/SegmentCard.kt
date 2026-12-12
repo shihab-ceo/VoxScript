@@ -25,6 +25,8 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
@@ -370,7 +372,12 @@ fun SegmentCard(
             ),
         ) {
           Icon(
-            imageVector = Icons.Rounded.RecordVoiceOver,
+            imageVector =
+              if (assignedVoice.id.startsWith("preset_api_")) {
+                Icons.Rounded.Lock
+              } else {
+                Icons.Rounded.RecordVoiceOver
+              },
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(16.dp),
@@ -481,6 +488,35 @@ fun SegmentCard(
             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.56f),
           )
+        }
+      }
+
+      if (!segment.fallbackStatusMessage.isNullOrBlank()) {
+        Surface(
+          modifier = Modifier.fillMaxWidth().testTag("segment_fallback_badge_${segment.index}"),
+          shape = RoundedCornerShape(10.dp),
+          color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.42f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Info,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.secondary,
+              modifier = Modifier.size(15.dp),
+            )
+            Text(
+              text = segment.fallbackStatusMessage,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
         }
       }
 

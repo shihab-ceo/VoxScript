@@ -1,5 +1,6 @@
 package com.example.ui
 
+import com.example.models.ApiProviderConfig
 import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
 import com.example.models.WorkspaceSnapshot
@@ -403,6 +404,73 @@ class EditorViewModelTest {
 
       val fallbackId = vm.segments.value[0].voiceProfileId
       assertTrue(fallbackId == ModelDefaults.defaultEnglishVoice.id || fallbackId == ModelDefaults.defaultBengaliVoice.id)
+    }
+
+  @Test
+  fun `savePresetConfiguration binds dedicated API locks speaker tags across parse and resets cleanly`() =
+    runTest(testDispatcher) {
+      val tmpDir = Files.createTempDirectory("editor_char_api_test").toFile().apply { deleteOnExit() }
+      val cacheManager = CacheManager(File(tmpDir, "cache"))
+      val fakeProvider = FakeWavProvider()
+      val router = TtsRouter(builtInProvider = fakeProvider)
+      val controller =
+        SequentialPlaybackController(
+          ttsRouter = router,
+          cacheManager = cacheManager,
+          audioPlayer = IdleAudioPlayer(),
+          scope = kotlinx.coroutines.CoroutineScope(testDispatcher),
+          enableSingleLookaheadPrefetch = false,
+        )
+      val presetRepo = InMemoryPresetRepository()
+      val vm =
+        EditorViewModel(
+          playbackController = controller,
+          ttsRouter = router,
+          voicePresetRepository = presetRepo,
+        )
+
+      advanceUntilIdle()
+      withContext(Dispatchers.IO) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+
+      val maleBase = vm.allPresets.value.first { it.id == "preset_male_deep" }
+      val configuredMale =
+        maleBase.copy(
+          preferredModelName = "bn-BD-PradeepNeural",
+          preferredLanguageCode = "bn-BD",
+          dedicatedApiConfig =
+            ApiProviderConfig(
+              id = "preset_cfg_male",
+              name = "Bangla Male API",
+              baseUrl = "https://male-bn.example.com",
+              defaultModel = "bn-BD-PradeepNeural",
+            ),
+          lockVoiceAndApi = true,
+        )
+
+      vm.savePresetConfiguration(configuredMale, applyToActiveSegment = true)
+      advanceUntilIdle()
+
+      val expectedVoiceId = ModelDefaults.dedicatedVoiceProfileId("preset_male_deep")
+      assertTrue(vm.availableVoices.value.any { it.id == expectedVoiceId })
+      assertEquals(expectedVoiceId, vm.segments.value.first().voiceProfileId)
+
+      // Speaker tag [Male] automatically binds to locked dedicated API voice profile
+      vm.onScriptTextChanged("[Male]: স্বাগতম ভক্সস্ক্রিপ্ট স্টুডিওতে।")
+      vm.parseText()
+      advanceUntilIdle()
+      withContext(Dispatchers.Default) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+
+      assertEquals(1, vm.segments.value.size)
+      assertEquals("Male", vm.segments.value[0].appliedPresetName)
+      assertEquals(expectedVoiceId, vm.segments.value[0].voiceProfileId)
+
+      // Resetting built-in preset restores default config cleanly
+      vm.resetBuiltInPreset("preset_male_deep")
+      advanceUntilIdle()
+      val resetMale = vm.allPresets.value.first { it.id == "preset_male_deep" }
+      assertEquals(null, resetMale.dedicatedApiConfig)
     }
 }
 

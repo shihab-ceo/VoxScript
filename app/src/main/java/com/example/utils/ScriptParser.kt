@@ -45,7 +45,8 @@ object ScriptParser {
       )
     }
 
-    val safeVoices = availableVoices.ifEmpty { ModelDefaults.builtInPresetVoices }
+    val baseVoices = availableVoices.ifEmpty { ModelDefaults.builtInPresetVoices }
+    val safeVoices = ModelDefaults.mergeVoicesWithPresetDedicatedProfiles(baseVoices, presets)
     val validVoiceIds = safeVoices.map { it.id }.toSet()
     val normalizedExplicit =
       explicitSpeakerMap.entries.associate { (k, v) -> VoiceMapper.normalizeKey(k) to v }
@@ -108,7 +109,12 @@ object ScriptParser {
               fallbackVoiceId = fallbackVoiceId,
               preferredLanguageHint = textLangHint,
             )
-          val finalVoiceId = explicitId ?: resolved.voiceProfileId
+          val finalVoiceId =
+            if (matchedPreset.lockVoiceAndApi) {
+              resolved.voiceProfileId
+            } else {
+              explicitId ?: resolved.voiceProfileId
+            }
           if (speaker.isNotBlank()) {
             speakerVoiceMap[speaker] = finalVoiceId
           }

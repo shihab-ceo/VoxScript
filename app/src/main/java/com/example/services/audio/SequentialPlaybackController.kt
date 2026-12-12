@@ -4,7 +4,9 @@ import com.example.models.ApiProviderConfig
 import com.example.models.PlaybackState
 import com.example.models.SegmentStatus
 import com.example.models.TextSegment
+import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
+import com.example.services.tts.RoutedSynthesisOutcome
 import com.example.services.tts.TtsErrorType
 import com.example.services.tts.TtsRouter
 import com.example.services.tts.TtsSynthesisResult
@@ -52,6 +54,7 @@ class SequentialPlaybackController(
 
   private var availableVoices: List<VoiceProfile> = ModelDefaults.builtInPresetVoices
   private var providerConfigs: List<ApiProviderConfig> = emptyList()
+  private var characterPresets: List<VoicePreset> = ModelDefaults.builtInCharacterPresets
 
   private var queueJob: Job? = null
   private var prefetchJob: kotlinx.coroutines.Deferred<Unit>? = null
@@ -109,8 +112,14 @@ class SequentialPlaybackController(
   fun updateVoiceAndProviderContext(
     voices: List<VoiceProfile>,
     providers: List<ApiProviderConfig>,
+    presets: List<VoicePreset> = characterPresets,
   ) {
-    availableVoices = voices.ifEmpty { ModelDefaults.builtInPresetVoices }
+    characterPresets = presets.ifEmpty { ModelDefaults.builtInCharacterPresets }
+    availableVoices =
+      ModelDefaults.mergeVoicesWithPresetDedicatedProfiles(
+        baseVoices = voices.ifEmpty { ModelDefaults.builtInPresetVoices },
+        presets = characterPresets,
+      )
     providerConfigs = providers
   }
 
@@ -373,15 +382,16 @@ class SequentialPlaybackController(
   }
 
   private suspend fun synthesizeForExportIfNeeded(segment: TextSegment): Pair<File?, String?> {
-    val voice = resolveVoice(segment)
-    val cached = resolveCachedFileForSegment(segment, voice)
+    val routing = resolveRoutingForSegment(segment)
+    val voice = routing.voiceProfile
+    val cached = resolveCachedFileForSegment(segment, voice, routing.characterCacheKey)
     if (cached != null) {
-      updateSegmentReady(segment.id, cached.absolutePath)
+      updateSegmentReady(segment.id, cached.absolutePath, fallbackMessage = null)
       return cached to null
     }
 
-    updateSegmentStatus(segment.id, SegmentStatus.GENERATING, errorMessage = null)
-    val cacheKey = cacheManager.computeCacheKey(segment, voice)
+    updateSegmentStatus(segment.id, SegmentStatus.GENERATING, errorMessage = null, fallbackMessage = null)
+    val cacheKey = cacheManager.computeCacheKey(segment, voice, routing.characterCacheKey)
     val targetFile = cacheManager.resolveTargetFile(cacheKey)
     val outcome =
       ttsRouter.synthesizeWithFallback(
@@ -391,17 +401,21 @@ class SequentialPlaybackController(
         pitch = segment.pitchOverride ?: voice.pitch,
         rate = segment.rateOverride ?: voice.rate,
         outputFile = targetFile,
+        fallbackDeviceVoice = routing.fallbackDeviceVoice,
+        dedicatedProviderConfig = routing.dedicatedProviderConfig,
       )
 
     return when (val res = outcome.result) {
       is TtsSynthesisResult.AudioFile -> {
         val file = File(res.filePath)
-        updateSegmentReady(segment.id, res.filePath)
+        val fallbackNote = buildFallbackNotice(outcome, routing.fallbackDeviceVoice)
+        updateSegmentReady(segment.id, res.filePath, fallbackMessage = fallbackNote)
         refreshCacheStats()
         file to null
       }
       is TtsSynthesisResult.SpokenDirectly -> {
-        updateSegmentStatus(segment.id, SegmentStatus.PENDING, errorMessage = null)
+        val fallbackNote = buildFallbackNotice(outcome, routing.fallbackDeviceVoice)
+        updateSegmentStatus(segment.id, SegmentStatus.PENDING, errorMessage = null, fallbackMessage = fallbackNote)
         null to "Device TTS engine does not support file export on this voice."
       }
       is TtsSynthesisResult.Failure -> {
@@ -428,14 +442,16 @@ class SequentialPlaybackController(
 
         val segment = listSnapshot[index]
         currentActiveIndex = index
-        val voice = resolveVoice(segment)
+        val routing = resolveRoutingForSegment(segment)
+        val voice = routing.voiceProfile
 
         // 1. Check cache or synthesize current segment
-        var cachedFile = resolveCachedFileForSegment(segment, voice)
+        var cachedFile = resolveCachedFileForSegment(segment, voice, routing.characterCacheKey)
         var spokenDirectly = false
+        var activeFallbackNote: String? = null
 
         if (cachedFile == null) {
-          updateSegmentStatus(segment.id, SegmentStatus.GENERATING, errorMessage = null)
+          updateSegmentStatus(segment.id, SegmentStatus.GENERATING, errorMessage = null, fallbackMessage = null)
           _playbackState.value =
             PlaybackState(
               isPlaying = false,
@@ -446,7 +462,7 @@ class SequentialPlaybackController(
               progressMessage = "Synthesizing ${index + 1}/${listSnapshot.size}...",
             )
 
-          val cacheKey = cacheManager.computeCacheKey(segment, voice)
+          val cacheKey = cacheManager.computeCacheKey(segment, voice, routing.characterCacheKey)
           val targetFile = cacheManager.resolveTargetFile(cacheKey)
           val outcome =
             ttsRouter.synthesizeWithFallback(
@@ -456,17 +472,29 @@ class SequentialPlaybackController(
               pitch = segment.pitchOverride ?: voice.pitch,
               rate = segment.rateOverride ?: voice.rate,
               outputFile = targetFile,
+              fallbackDeviceVoice = routing.fallbackDeviceVoice,
+              dedicatedProviderConfig = routing.dedicatedProviderConfig,
             )
+
+          activeFallbackNote = buildFallbackNotice(outcome, routing.fallbackDeviceVoice)
 
           when (val result = outcome.result) {
             is TtsSynthesisResult.AudioFile -> {
               cachedFile = File(result.filePath)
-              updateSegmentReady(segment.id, result.filePath)
+              updateSegmentReady(segment.id, result.filePath, fallbackMessage = activeFallbackNote)
               refreshCacheStats()
             }
             is TtsSynthesisResult.SpokenDirectly -> {
               // Built-in TTS spoke the segment directly as fallback
               spokenDirectly = true
+              if (activeFallbackNote != null) {
+                updateSegmentStatus(
+                  segment.id,
+                  SegmentStatus.COMPLETED,
+                  errorMessage = null,
+                  fallbackMessage = activeFallbackNote,
+                )
+              }
             }
             is TtsSynthesisResult.Failure -> {
               if (result.errorType == TtsErrorType.CANCELLED) {
@@ -487,7 +515,7 @@ class SequentialPlaybackController(
             }
           }
         } else {
-          updateSegmentReady(segment.id, cachedFile.absolutePath)
+          updateSegmentReady(segment.id, cachedFile.absolutePath, fallbackMessage = null)
         }
 
         waitWhilePaused()
@@ -496,19 +524,25 @@ class SequentialPlaybackController(
         // (keeps concurrency capped at <= 2 segments and avoids colliding with direct OS speak)
         if (!spokenDirectly && enableSingleLookaheadPrefetch && index + 1 < _segments.value.size) {
           val nextSeg = _segments.value[index + 1]
-          val nextVoice = resolveVoice(nextSeg)
-          if (!nextVoice.isBuiltIn && resolveCachedFileForSegment(nextSeg, nextVoice) == null) {
+          val nextRouting = resolveRoutingForSegment(nextSeg)
+          val nextVoice = nextRouting.voiceProfile
+          if (!nextVoice.isBuiltIn && resolveCachedFileForSegment(nextSeg, nextVoice, nextRouting.characterCacheKey) == null) {
             prefetchJob?.cancel()
             prefetchJob =
               scope.async(Dispatchers.IO) {
-                prefetchSingleSegment(nextSeg, nextVoice)
+                prefetchSingleSegment(nextSeg, nextRouting)
               }
           }
         }
 
         // 3. Play audio file if not already spoken directly
         if (!spokenDirectly && cachedFile != null) {
-          updateSegmentStatus(segment.id, SegmentStatus.PLAYING, errorMessage = null)
+          updateSegmentStatus(
+            segment.id,
+            SegmentStatus.PLAYING,
+            errorMessage = null,
+            fallbackMessage = activeFallbackNote,
+          )
           _playbackState.value =
             PlaybackState(
               isPlaying = true,
@@ -516,7 +550,12 @@ class SequentialPlaybackController(
               isGenerating = false,
               currentSegmentIndex = index,
               totalSegments = _segments.value.size,
-              progressMessage = "Playing ${index + 1}/${_segments.value.size}",
+              progressMessage =
+                if (activeFallbackNote != null) {
+                  "Fallback active • Playing ${index + 1}/${_segments.value.size}"
+                } else {
+                  "Playing ${index + 1}/${_segments.value.size}"
+                },
             )
 
           when (val playResult = audioPlayer.playFile(cachedFile.absolutePath)) {
@@ -576,8 +615,9 @@ class SequentialPlaybackController(
     }
   }
 
-  private suspend fun prefetchSingleSegment(segment: TextSegment, voice: VoiceProfile) {
-    val key = cacheManager.computeCacheKey(segment, voice)
+  private suspend fun prefetchSingleSegment(segment: TextSegment, routing: SegmentRouting) {
+    val voice = routing.voiceProfile
+    val key = cacheManager.computeCacheKey(segment, voice, routing.characterCacheKey)
     if (cacheManager.getCachedFile(key) != null) return
     val targetFile = cacheManager.resolveTargetFile(key)
     val outcome =
@@ -589,10 +629,11 @@ class SequentialPlaybackController(
         rate = segment.rateOverride ?: voice.rate,
         outputFile = targetFile,
         allowFallbackToDevice = false,
+        dedicatedProviderConfig = routing.dedicatedProviderConfig,
       )
     val res = outcome.result
     if (res is TtsSynthesisResult.AudioFile) {
-      updateSegmentReady(segment.id, res.filePath)
+      updateSegmentReady(segment.id, res.filePath, fallbackMessage = null)
       refreshCacheStats()
     }
   }
@@ -600,13 +641,14 @@ class SequentialPlaybackController(
   private suspend fun resolveCachedFileForSegment(
     segment: TextSegment,
     voice: VoiceProfile,
+    characterCacheKey: String = segment.appliedPresetId.orEmpty(),
   ): File? {
     val existingPath = segment.cachedAudioPath
     if (!existingPath.isNullOrBlank()) {
       val file = File(existingPath)
       if (file.exists() && file.length() > 0L) return file
     }
-    val key = cacheManager.computeCacheKey(segment, voice)
+    val key = cacheManager.computeCacheKey(segment, voice, characterCacheKey)
     return cacheManager.getCachedFile(key)
   }
 
@@ -627,6 +669,116 @@ class SequentialPlaybackController(
     }
   }
 
+  private data class SegmentRouting(
+    val voiceProfile: VoiceProfile,
+    val dedicatedProviderConfig: ApiProviderConfig?,
+    val fallbackDeviceVoice: VoiceProfile,
+    val characterCacheKey: String,
+  )
+
+  private fun resolveRoutingForSegment(segment: TextSegment): SegmentRouting {
+    val linkedPreset =
+      segment.appliedPresetId?.let { presetId ->
+        characterPresets.firstOrNull { it.id == presetId }
+      }
+    val dedicatedConfig =
+      linkedPreset?.dedicatedApiConfig
+        ?.takeIf { it.baseUrl.isNotBlank() }
+        ?.let(ModelDefaults::sanitize)
+
+    val lockedDedicatedVoice =
+      if (linkedPreset != null && linkedPreset.lockVoiceAndApi && dedicatedConfig != null) {
+        ModelDefaults.buildDedicatedVoiceProfile(linkedPreset)
+      } else {
+        null
+      }
+
+    val voiceProfile =
+      lockedDedicatedVoice
+        ?: resolveLockedPresetVoice(linkedPreset)
+        ?: resolveVoice(segment)
+
+    val textHasBengali = VoiceMapper.containsSignificantBengali(segment.text)
+    val fallbackLanguage =
+      if (textHasBengali) "bn-BD" else linkedPreset?.preferredLanguageCode
+    val fallbackDeviceVoice =
+      ModelDefaults.resolveBanglaOrBestFallbackVoice(
+        availableVoices = availableVoices,
+        preferredLanguage = fallbackLanguage,
+      )
+
+    val characterCacheKey =
+      if (linkedPreset != null) {
+        listOf(
+          linkedPreset.id,
+          linkedPreset.lockVoiceAndApi.toString(),
+          dedicatedConfig?.baseUrl.orEmpty(),
+          dedicatedConfig?.endpointPath.orEmpty(),
+          dedicatedConfig?.requestTemplateType?.name.orEmpty(),
+          dedicatedConfig?.defaultModel.orEmpty(),
+        ).joinToString(":")
+      } else {
+        segment.appliedPresetId.orEmpty()
+      }
+
+    return SegmentRouting(
+      voiceProfile = voiceProfile,
+      dedicatedProviderConfig = dedicatedConfig,
+      fallbackDeviceVoice = fallbackDeviceVoice,
+      characterCacheKey = characterCacheKey,
+    )
+  }
+
+  private fun resolveLockedPresetVoice(preset: VoicePreset?): VoiceProfile? {
+    if (preset == null || !preset.lockVoiceAndApi) return null
+    val prefId = preset.preferredVoiceProfileId?.takeIf { it.isNotBlank() }
+    if (prefId != null) {
+      availableVoices.firstOrNull { it.id == prefId }?.let { return it }
+    }
+    val providerId = preset.preferredProviderId?.takeIf { it.isNotBlank() }
+    val modelName = preset.preferredModelName?.takeIf { it.isNotBlank() }
+    if (providerId != null) {
+      val matchingProviderVoices = availableVoices.filter { it.providerId == providerId }
+      if (modelName != null) {
+        matchingProviderVoices
+          .firstOrNull {
+            it.remoteVoiceId.equals(modelName, ignoreCase = true) ||
+              it.name.contains(modelName, ignoreCase = true)
+          }
+          ?.let { return it }
+      }
+      matchingProviderVoices.firstOrNull()?.let { return it }
+      val knownProvider = providerConfigs.firstOrNull { it.id == providerId }
+      if (knownProvider != null) {
+        return VoiceProfile(
+          id = prefId ?: "${providerId}_${modelName ?: "locked"}",
+          name = "${knownProvider.name}: ${modelName ?: preset.name}",
+          languageCode = preset.preferredLanguageCode?.ifBlank { null } ?: "bn-BD",
+          providerId = providerId,
+          remoteVoiceId = modelName ?: knownProvider.defaultModel.ifBlank { null },
+          pitch = preset.pitch,
+          rate = preset.rate,
+          isBuiltIn = false,
+        )
+      }
+    }
+    return null
+  }
+
+  private fun buildFallbackNotice(
+    outcome: RoutedSynthesisOutcome,
+    fallbackDeviceVoice: VoiceProfile,
+  ): String? {
+    if (!outcome.usedFallback) return null
+    val shortVoice = fallbackDeviceVoice.name.substringBefore(" •")
+    val reason = outcome.fallbackReason?.take(72)?.takeIf { it.isNotBlank() }
+    return if (reason != null) {
+      "Fallback to $shortVoice (${fallbackDeviceVoice.languageCode}) • $reason"
+    } else {
+      "Fallback to $shortVoice (${fallbackDeviceVoice.languageCode})"
+    }
+  }
+
   private fun resolveVoice(segment: TextSegment): VoiceProfile {
     availableVoices.firstOrNull { it.id == segment.voiceProfileId }?.let { return it }
     val fallbackId =
@@ -644,11 +796,16 @@ class SequentialPlaybackController(
     segmentId: String,
     status: SegmentStatus,
     errorMessage: String?,
+    fallbackMessage: String? = null,
   ) {
     _segments.update { list ->
       list.map { seg ->
         if (seg.id == segmentId) {
-          seg.copy(status = status, errorMessage = errorMessage)
+          seg.copy(
+            status = status,
+            errorMessage = errorMessage,
+            fallbackStatusMessage = fallbackMessage ?: seg.fallbackStatusMessage.takeIf { status == SegmentStatus.COMPLETED },
+          )
         } else {
           seg
         }
@@ -656,7 +813,11 @@ class SequentialPlaybackController(
     }
   }
 
-  private fun updateSegmentReady(segmentId: String, filePath: String) {
+  private fun updateSegmentReady(
+    segmentId: String,
+    filePath: String,
+    fallbackMessage: String? = null,
+  ) {
     _segments.update { list ->
       list.map { seg ->
         if (seg.id == segmentId) {
@@ -664,6 +825,7 @@ class SequentialPlaybackController(
             cachedAudioPath = filePath,
             status = SegmentStatus.READY,
             errorMessage = null,
+            fallbackStatusMessage = fallbackMessage,
           )
         } else {
           seg

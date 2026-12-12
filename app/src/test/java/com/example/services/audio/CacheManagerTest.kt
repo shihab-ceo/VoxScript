@@ -32,6 +32,13 @@ class CacheManagerTest {
 
     val seg = TextSegment("id1", 0, "Host", "Hello world", voice.id)
     assertEquals(k1, cache.computeCacheKey(seg, voice))
+
+    val segMale = seg.copy(appliedPresetId = "preset_male_deep")
+    val segElder = seg.copy(appliedPresetId = "preset_elder")
+    val kMale = cache.computeCacheKey(segMale, voice)
+    val kElder = cache.computeCacheKey(segElder, voice)
+    assertNotEquals(k1, kMale)
+    assertNotEquals(kMale, kElder)
   }
 
   @Test

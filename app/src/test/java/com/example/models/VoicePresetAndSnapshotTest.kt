@@ -162,6 +162,63 @@ class VoicePresetAndSnapshotTest {
     assertEquals("Elder", ModelDefaults.matchPresetForSpeakerTag("Dramatic")?.name)
     assertEquals(null, ModelDefaults.matchPresetForSpeakerTag("বাংলা"))
   }
+
+  @Test
+  fun `dedicated character API config and lockVoiceAndApi serialize and prioritize Bangla fallback`() {
+    val dedicatedApi =
+      ApiProviderConfig(
+        id = "preset_cfg_male",
+        name = "Bangla Male Server",
+        baseUrl = "https://bangla-male.example.com",
+        defaultModel = "bn-BD-PradeepNeural",
+        endpointPath = "/v1/audio/speech",
+      )
+    val lockedPreset =
+      ModelDefaults.builtInCharacterPresets.first { it.id == "preset_male_deep" }.copy(
+        preferredModelName = "bn-BD-PradeepNeural",
+        preferredLanguageCode = "bn-BD",
+        dedicatedApiConfig = dedicatedApi,
+        lockVoiceAndApi = true,
+      )
+    val json = ModelJsonSerializer.voicePresetsToJson(listOf(lockedPreset))
+    val restored = ModelJsonSerializer.voicePresetsFromJson(json).single()
+    assertEquals(dedicatedApi, restored.dedicatedApiConfig)
+    assertTrue(restored.lockVoiceAndApi)
+
+    val mergedVoices =
+      ModelDefaults.mergeVoicesWithPresetDedicatedProfiles(
+        baseVoices = ModelDefaults.builtInPresetVoices,
+        presets = listOf(restored),
+      )
+    val resolved =
+      ModelDefaults.resolveVoiceAndParamsForPreset(
+        preset = restored,
+        availableVoices = mergedVoices,
+        fallbackVoiceId = ModelDefaults.defaultEnglishVoice.id,
+      )
+    assertEquals(ModelDefaults.dedicatedVoiceProfileId("preset_male_deep"), resolved.voiceProfileId)
+    assertTrue(resolved.matchedSpecializedVoice)
+
+    // Bangla fallback voice prioritized by default
+    val bnFallback =
+      ModelDefaults.resolveBanglaOrBestFallbackVoice(
+        availableVoices = ModelDefaults.builtInPresetVoices,
+        preferredLanguage = null,
+      )
+    assertEquals(ModelDefaults.defaultBengaliVoice.id, bnFallback.id)
+
+    val segWithFallback =
+      TextSegment(
+        id = "s_fb",
+        index = 0,
+        speakerLabel = "Male",
+        text = "হ্যালো",
+        voiceProfileId = resolved.voiceProfileId,
+        fallbackStatusMessage = "Fallback to Device Bengali (bn-BD)",
+      )
+    val segRestored = ModelJsonSerializer.textSegmentFromJson(ModelJsonSerializer.toJson(segWithFallback))
+    assertEquals(segWithFallback, segRestored)
+  }
 }
 
 

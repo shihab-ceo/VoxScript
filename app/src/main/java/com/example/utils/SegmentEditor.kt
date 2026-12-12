@@ -34,7 +34,8 @@ object SegmentEditor {
     val effectivePitch = segment.pitchOverride ?: voiceProfile?.pitch ?: VoiceProfile.DEFAULT_PITCH
     val effectiveRate = segment.rateOverride ?: voiceProfile?.rate ?: VoiceProfile.DEFAULT_RATE
     val providerPart = voiceProfile?.let { "${it.providerId}|${it.languageCode}|${it.remoteVoiceId.orEmpty()}" }.orEmpty()
-    return "$normalizedText|${segment.voiceProfileId}|$providerPart|$effectivePitch|$effectiveRate"
+    val presetPart = segment.appliedPresetId.orEmpty()
+    return "$normalizedText|${segment.voiceProfileId}|$providerPart|$presetPart|$effectivePitch|$effectiveRate"
   }
 
   /**
@@ -123,6 +124,7 @@ object SegmentEditor {
           status = statusOverride ?: SegmentStatus.PENDING,
           cachedAudioPath = null,
           errorMessage = null,
+          fallbackStatusMessage = null,
         )
       } else {
         current.copy(

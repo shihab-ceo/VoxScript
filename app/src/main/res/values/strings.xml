@@ -83,4 +83,23 @@
     <string name="action_use_on_active_segment">Use on Active Segment</string>
     <string name="voice_dialog_provider_builtin">Built-in Device TTS</string>
     <string name="voice_dialog_provider_custom">Custom HTTP / Neural API</string>
+
+    <string name="char_config_title">Configure %1$s</string>
+    <string name="char_config_name_label">Character / Preset Name</string>
+    <string name="char_config_subtitle_label">Delivery Style / Note</string>
+    <string name="char_config_lock_title">Lock Saved Voice &amp; API</string>
+    <string name="char_config_lock_hint">Speaker tags and preset clicks stay bound to this API &amp; voice without drifting.</string>
+    <string name="char_config_lang_label">Default Language Priority</string>
+    <string name="char_config_lang_bn">Bangla (bn-BD)</string>
+    <string name="char_config_lang_en">English (en-US)</string>
+    <string name="char_config_lang_auto">Auto</string>
+    <string name="char_config_routing_label">Voice &amp; API Source</string>
+    <string name="char_config_mode_voice">Device / Saved Voice</string>
+    <string name="char_config_mode_dedicated_api">Dedicated HTTP API</string>
+    <string name="char_config_model_id_label">Voice / Model ID</string>
+    <string name="char_config_test_api">Test API</string>
+    <string name="char_config_reset_default">Reset</string>
+    <string name="action_configure_preset">Configure character API &amp; voice</string>
+    <string name="badge_locked_api">Locked API</string>
+    <string name="badge_locked_voice">Locked</string>
 </resources>

@@ -57,8 +57,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.models.TextSegment
+import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
 import com.example.services.audio.AudioDownloadManager
+import com.example.ui.components.CharacterPresetConfigDialog
 import com.example.ui.components.SaveCustomPresetDialog
 import com.example.ui.components.ScriptInputPanel
 import com.example.ui.components.SegmentCard
@@ -86,6 +88,7 @@ fun MultiVoiceEditorScreen(
 ) {
   var voicePickerTargetSegment by remember { mutableStateOf<TextSegment?>(null) }
   var showSavePresetDialog by remember { mutableStateOf(false) }
+  var configuringPreset by remember { mutableStateOf<VoicePreset?>(null) }
 
   val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
   val segments by viewModel.segments.collectAsStateWithLifecycle()
@@ -214,6 +217,7 @@ fun MultiVoiceEditorScreen(
             ScriptInputSlot(viewModel = viewModel)
             VoicePresetSlot(
               viewModel = viewModel,
+              onConfigurePreset = { configuringPreset = it },
               onOpenSaveDialog = { showSavePresetDialog = true },
             )
           }
@@ -227,6 +231,7 @@ fun MultiVoiceEditorScreen(
               availableVoices = availableVoices,
               includeScriptInputHeader = false,
               includePresetBarHeader = false,
+              onConfigurePreset = { configuringPreset = it },
               onOpenSavePresetDialog = { showSavePresetDialog = true },
               onOpenVoicePicker = { segment -> voicePickerTargetSegment = segment },
             )
@@ -238,6 +243,7 @@ fun MultiVoiceEditorScreen(
           availableVoices = availableVoices,
           includeScriptInputHeader = true,
           includePresetBarHeader = true,
+          onConfigurePreset = { configuringPreset = it },
           onOpenSavePresetDialog = { showSavePresetDialog = true },
           onOpenVoicePicker = { segment -> voicePickerTargetSegment = segment },
           modifier = Modifier.widthIn(max = 620.dp),
@@ -281,6 +287,31 @@ fun MultiVoiceEditorScreen(
       onDismiss = { showSavePresetDialog = false },
     )
   }
+
+  configuringPreset?.let { presetToEdit ->
+    CharacterPresetConfigDialog(
+      preset = presetToEdit,
+      availableVoices = availableVoices,
+      onTestDedicatedApi = viewModel::testDedicatedPresetApi,
+      onSavePreset = { updatedPreset ->
+        viewModel.savePresetConfiguration(
+          updatedPreset = updatedPreset,
+          applyToActiveSegment = viewModel.selectedPresetId.value == updatedPreset.id,
+        )
+        configuringPreset = null
+      },
+      onResetBuiltIn =
+        if (presetToEdit.isBuiltIn) {
+          {
+            viewModel.resetBuiltInPreset(presetToEdit.id)
+            configuringPreset = null
+          }
+        } else {
+          null
+        },
+      onDismiss = { configuringPreset = null },
+    )
+  }
 }
 
 @Composable
@@ -308,6 +339,7 @@ private fun ScriptInputSlot(
 @Composable
 private fun VoicePresetSlot(
   viewModel: EditorViewModel,
+  onConfigurePreset: (VoicePreset) -> Unit,
   onOpenSaveDialog: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -330,6 +362,7 @@ private fun VoicePresetSlot(
     targetSegmentLabel = targetLabel,
     canSavePreset = targetSeg != null,
     onSelectPreset = viewModel::applyPresetToSelectedSegment,
+    onConfigurePreset = onConfigurePreset,
     onOpenSavePresetDialog = onOpenSaveDialog,
     onDeleteCustomPreset = viewModel::deleteCustomPreset,
     modifier = modifier,
@@ -342,6 +375,7 @@ private fun SegmentListSlot(
   availableVoices: List<VoiceProfile>,
   includeScriptInputHeader: Boolean,
   includePresetBarHeader: Boolean,
+  onConfigurePreset: (VoicePreset) -> Unit,
   onOpenSavePresetDialog: () -> Unit,
   onOpenVoicePicker: (TextSegment) -> Unit,
   modifier: Modifier = Modifier,
@@ -377,6 +411,7 @@ private fun SegmentListSlot(
       item(key = "voice_preset_bar_header", contentType = "preset_bar") {
         VoicePresetSlot(
           viewModel = viewModel,
+          onConfigurePreset = onConfigurePreset,
           onOpenSaveDialog = onOpenSavePresetDialog,
         )
       }

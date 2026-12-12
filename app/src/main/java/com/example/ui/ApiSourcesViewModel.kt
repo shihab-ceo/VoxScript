@@ -169,7 +169,9 @@ class ApiSourcesViewModel(
         preferredModelName = voice.remoteVoiceId ?: targetPreset.preferredModelName,
         preferredProviderId = voice.providerId,
         preferredLanguageCode = voice.languageCode,
-        subtitle = "$shortVoiceLabel • Mapped",
+        dedicatedApiConfig = null,
+        lockVoiceAndApi = true,
+        subtitle = "$shortVoiceLabel • Locked",
       )
     viewModelScope.launch {
       voicePresetRepository?.addOrUpdatePreset(updatedPreset)

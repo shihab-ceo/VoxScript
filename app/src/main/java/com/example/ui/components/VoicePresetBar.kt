@@ -17,11 +17,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,6 +66,7 @@ fun VoicePresetBar(
   targetSegmentLabel: String?,
   canSavePreset: Boolean,
   onSelectPreset: (VoicePreset) -> Unit,
+  onConfigurePreset: (VoicePreset) -> Unit = {},
   onOpenSavePresetDialog: () -> Unit,
   onDeleteCustomPreset: (String) -> Unit,
   modifier: Modifier = Modifier,
@@ -130,38 +136,60 @@ fun VoicePresetBar(
           }
         }
 
-        OutlinedButton(
-          onClick = onOpenSavePresetDialog,
-          enabled = canSavePreset,
-          shape = RoundedCornerShape(10.dp),
-          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-          border =
-            BorderStroke(
-              1.dp,
-              if (canSavePreset) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-              } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-              },
-            ),
-          colors =
-            ButtonDefaults.outlinedButtonColors(
-              contentColor = MaterialTheme.colorScheme.primary,
-            ),
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .testTag("save_custom_preset_button"),
+        val activePreset =
+          presets.firstOrNull { it.id == selectedPresetId } ?: presets.firstOrNull()
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-          Icon(
-            imageVector = Icons.Rounded.BookmarkAdd,
-            contentDescription = null,
-            modifier = Modifier.size(15.dp),
-          )
-          Spacer(modifier = Modifier.width(4.dp))
-          Text(
-            text = stringResource(R.string.action_save_preset),
-            style = MaterialTheme.typography.labelMedium,
-          )
+          if (activePreset != null) {
+            IconButton(
+              onClick = { onConfigurePreset(activePreset) },
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("configure_active_preset_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Tune,
+                contentDescription = stringResource(R.string.action_configure_preset),
+                tint = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+          OutlinedButton(
+            onClick = onOpenSavePresetDialog,
+            enabled = canSavePreset,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            border =
+              BorderStroke(
+                1.dp,
+                if (canSavePreset) {
+                  MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                } else {
+                  MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                },
+              ),
+            colors =
+              ButtonDefaults.outlinedButtonColors(
+                contentColor = MaterialTheme.colorScheme.primary,
+              ),
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .testTag("save_custom_preset_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.BookmarkAdd,
+              contentDescription = null,
+              modifier = Modifier.size(15.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+              text = stringResource(R.string.action_save_preset),
+              style = MaterialTheme.typography.labelMedium,
+            )
+          }
         }
       }
 
@@ -176,6 +204,7 @@ fun VoicePresetBar(
             preset = preset,
             isSelected = isSelected,
             onClick = { onSelectPreset(preset) },
+            onConfigure = { onConfigurePreset(preset) },
             onDelete = if (!preset.isBuiltIn) ({ onDeleteCustomPreset(preset.id) }) else null,
           )
         }
@@ -184,13 +213,21 @@ fun VoicePresetBar(
   }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun VoicePresetChip(
   preset: VoicePreset,
   isSelected: Boolean,
   onClick: () -> Unit,
+  onConfigure: () -> Unit,
   onDelete: (() -> Unit)?,
 ) {
+  val hasDedicatedApi =
+    preset.dedicatedApiConfig != null && preset.dedicatedApiConfig.baseUrl.isNotBlank()
+  val hasLockedVoice =
+    preset.lockVoiceAndApi &&
+      (hasDedicatedApi || !preset.preferredVoiceProfileId.isNullOrBlank())
+
   val containerColor =
     if (isSelected) {
       MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
@@ -207,7 +244,10 @@ private fun VoicePresetChip(
   Surface(
     modifier = Modifier
       .minimumInteractiveComponentSize()
-      .clickable(onClick = onClick)
+      .combinedClickable(
+        onClick = onClick,
+        onLongClick = onConfigure,
+      )
       .testTag("voice_preset_chip_${preset.id}"),
     shape = RoundedCornerShape(12.dp),
     color = containerColor,
@@ -216,14 +256,28 @@ private fun VoicePresetChip(
     Row(
       modifier = Modifier.padding(
         start = 12.dp,
-        end = if (onDelete != null) 4.dp else 12.dp,
+        end = 4.dp,
         top = 7.dp,
         bottom = 7.dp,
       ),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-      if (!preset.isBuiltIn) {
+      if (hasDedicatedApi) {
+        Icon(
+          imageVector = Icons.Rounded.CloudQueue,
+          contentDescription = stringResource(R.string.badge_locked_api),
+          tint = MaterialTheme.colorScheme.tertiary,
+          modifier = Modifier.size(13.dp),
+        )
+      } else if (hasLockedVoice) {
+        Icon(
+          imageVector = Icons.Rounded.Lock,
+          contentDescription = stringResource(R.string.badge_locked_voice),
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(12.dp),
+        )
+      } else if (!preset.isBuiltIn) {
         Icon(
           imageVector = Icons.Rounded.Star,
           contentDescription = "Custom preset",
@@ -246,8 +300,11 @@ private fun VoicePresetChip(
           overflow = TextOverflow.Ellipsis,
         )
         val detail =
-          preset.subtitle.ifBlank {
-            String.format(Locale.US, "P %.2fx • S %.2fx", preset.pitch, preset.rate)
+          when {
+            hasDedicatedApi ->
+              "${preset.dedicatedApiConfig!!.name} • ${preset.preferredModelName ?: preset.preferredLanguageCode ?: "bn-BD"}"
+            preset.subtitle.isNotBlank() -> preset.subtitle
+            else -> String.format(Locale.US, "P %.2fx • S %.2fx", preset.pitch, preset.rate)
           }
         Text(
           text = detail,
@@ -262,11 +319,24 @@ private fun VoicePresetChip(
           overflow = TextOverflow.Ellipsis,
         )
       }
+      IconButton(
+        onClick = onConfigure,
+        modifier = Modifier
+          .minimumInteractiveComponentSize()
+          .testTag("configure_preset_${preset.id}"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.Tune,
+          contentDescription = stringResource(R.string.action_configure_preset),
+          modifier = Modifier.size(15.dp),
+          tint = if (hasDedicatedApi) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
       if (onDelete != null) {
         IconButton(
           onClick = onDelete,
           modifier = Modifier
-            .size(32.dp)
+            .minimumInteractiveComponentSize()
             .testTag("delete_custom_preset_${preset.id}"),
         ) {
           Icon(

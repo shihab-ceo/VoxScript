@@ -34,6 +34,7 @@ data class TextSegment(
   val appliedPresetId: String? = null,
   val appliedPresetName: String? = null,
   val appliedPresetIsCustom: Boolean = false,
+  val fallbackStatusMessage: String? = null,
 ) {
   companion object {
     const val DEFAULT_PAUSE_MS = 350

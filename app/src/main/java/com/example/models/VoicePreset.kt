@@ -22,4 +22,6 @@ data class VoicePreset(
   val preferredLanguageCode: String? = null,
   val voiceMatchKeywords: List<String> = emptyList(),
   val isBuiltIn: Boolean = false,
+  val dedicatedApiConfig: ApiProviderConfig? = null,
+  val lockVoiceAndApi: Boolean = true,
 )

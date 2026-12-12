@@ -24,6 +24,9 @@ class TtsRouter(
 
   /**
    * Synthesizes [text] with [voiceProfile] and optional fallback across enabled [providerConfigs].
+   * When [dedicatedProviderConfig] is supplied (e.g., from a Character Preset), routing targets that
+   * endpoint directly first and falls back cleanly to [fallbackDeviceVoice] (or built-in OS TTS)
+   * if unreachable.
    */
   suspend fun synthesizeWithFallback(
     text: String,
@@ -33,13 +36,26 @@ class TtsRouter(
     rate: Float = voiceProfile.rate,
     outputFile: File? = null,
     allowFallbackToDevice: Boolean = true,
+    fallbackDeviceVoice: VoiceProfile? = null,
+    dedicatedProviderConfig: ApiProviderConfig? = null,
   ): RoutedSynthesisOutcome {
+    val activeDedicated =
+      dedicatedProviderConfig
+        ?.takeIf { it.baseUrl.isNotBlank() }
+        ?.copy(enabled = true)
+
     val orderedEnabledConfigs =
       providerConfigs
         .filter { it.enabled }
         .sortedBy { it.priority }
 
-    val candidateChain = buildCandidateChain(voiceProfile, orderedEnabledConfigs, allowFallbackToDevice)
+    val candidateChain =
+      buildCandidateChain(
+        voiceProfile = voiceProfile,
+        orderedEnabledConfigs = orderedEnabledConfigs,
+        allowFallbackToDevice = allowFallbackToDevice,
+        dedicatedConfig = activeDedicated,
+      )
     val attempted = ArrayList<String>(candidateChain.size)
     var firstFailure: TtsSynthesisResult.Failure? = null
 
@@ -47,23 +63,25 @@ class TtsRouter(
       attempted.add(provider.providerId)
 
       val targetProfile =
-        if (provider.providerId == voiceProfile.providerId) {
-          voiceProfile
-        } else {
-          // Adapt profile safely when falling back to another provider
-          voiceProfile.copy(
-            providerId = provider.providerId,
-            remoteVoiceId =
-              if (provider.providerId == builtInProvider.providerId) {
-                null
-              } else {
-                orderedEnabledConfigs
-                  .firstOrNull { it.id == provider.providerId }
-                  ?.defaultModel
-                  ?.takeIf { it.isNotBlank() }
-              },
-            isBuiltIn = provider.providerId == builtInProvider.providerId,
-          )
+        when {
+          provider.providerId == builtInProvider.providerId && index > 0 && fallbackDeviceVoice != null ->
+            fallbackDeviceVoice.copy(pitch = pitch, rate = rate)
+          provider.providerId == voiceProfile.providerId -> voiceProfile
+          else ->
+            // Adapt profile safely when falling back to another provider
+            voiceProfile.copy(
+              providerId = provider.providerId,
+              remoteVoiceId =
+                if (provider.providerId == builtInProvider.providerId) {
+                  null
+                } else {
+                  orderedEnabledConfigs
+                    .firstOrNull { it.id == provider.providerId }
+                    ?.defaultModel
+                    ?.takeIf { it.isNotBlank() }
+                },
+              isBuiltIn = provider.providerId == builtInProvider.providerId,
+            )
         }
 
       val result =
@@ -151,7 +169,17 @@ class TtsRouter(
     voiceProfile: VoiceProfile,
     orderedEnabledConfigs: List<ApiProviderConfig>,
     allowFallbackToDevice: Boolean,
+    dedicatedConfig: ApiProviderConfig? = null,
   ): List<TtsProvider> {
+    if (dedicatedConfig != null) {
+      val chain = ArrayList<TtsProvider>(2)
+      chain.add(getOrCreateCustomProvider(dedicatedConfig))
+      if (allowFallbackToDevice) {
+        chain.add(builtInProvider)
+      }
+      return chain
+    }
+
     if (voiceProfile.providerId == builtInProvider.providerId) {
       return listOf(builtInProvider)
     }

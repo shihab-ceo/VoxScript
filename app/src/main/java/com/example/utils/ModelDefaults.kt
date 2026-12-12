@@ -208,6 +208,23 @@ object ModelDefaults {
       preset.id.contains("child", ignoreCase = true) ||
         preset.name.contains("child", ignoreCase = true)
 
+    if (preset.dedicatedApiConfig != null && preset.dedicatedApiConfig.baseUrl.isNotBlank()) {
+      val dedicatedId = dedicatedVoiceProfileId(preset.id)
+      val dedicatedProfile = availableVoices.firstOrNull { it.id == dedicatedId }
+      if (dedicatedProfile != null || preset.lockVoiceAndApi) {
+        val clampedPitch =
+          if (preset.isBuiltIn) clampPresetPitch(preset.pitch, isChildPreset) else clampPitch(preset.pitch)
+        val clampedRate =
+          if (preset.isBuiltIn) clampPresetRate(preset.rate) else clampRate(preset.rate)
+        return ResolvedPresetVoice(
+          voiceProfileId = dedicatedProfile?.id ?: dedicatedId,
+          pitch = clampedPitch,
+          rate = clampedRate,
+          matchedSpecializedVoice = true,
+        )
+      }
+    }
+
     if (availableVoices.isEmpty()) {
       val basePitch =
         if (preset.isBuiltIn) clampPresetPitch(preset.pitch, isChildPreset) else clampPitch(preset.pitch)
@@ -238,12 +255,12 @@ object ModelDefaults {
       var specializedHit = false
 
       if (!preset.preferredVoiceProfileId.isNullOrBlank() && voice.id == preset.preferredVoiceProfileId) {
-        score += 1_000
+        score += if (preset.lockVoiceAndApi) 2_000 else 1_000
         specializedHit = true
       }
 
       if (!preset.preferredProviderId.isNullOrBlank() && voice.providerId == preset.preferredProviderId) {
-        score += 300
+        score += if (preset.lockVoiceAndApi) 600 else 300
       }
 
       val modelHint = preset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
@@ -264,6 +281,9 @@ object ModelDefaults {
           voice.languageCode.equals(targetLangTag, ignoreCase = true) -> score += 260
           targetLangPrimary.isNotBlank() && voiceLangPrimary == targetLangPrimary -> score += 190
         }
+      } else if (voiceLangPrimary == "bn") {
+        // Prioritize Bangla voices by default when no explicit language override is active
+        score += 30
       }
 
       if (preset.voiceMatchKeywords.isNotEmpty()) {
@@ -345,6 +365,65 @@ object ModelDefaults {
     availableVoices: List<VoiceProfile>,
     fallbackVoiceId: String,
   ): String = resolveVoiceAndParamsForPreset(preset, availableVoices, fallbackVoiceId).voiceProfileId
+
+  fun dedicatedVoiceProfileId(presetId: String): String = "preset_api_$presetId"
+
+  fun buildDedicatedVoiceProfile(preset: VoicePreset): VoiceProfile? {
+    val rawCfg = preset.dedicatedApiConfig ?: return null
+    if (rawCfg.baseUrl.isBlank()) return null
+    val cfg = sanitize(rawCfg)
+    val modelOrVoice =
+      preset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: cfg.defaultModel.trim().takeIf { it.isNotEmpty() }
+    val language =
+      preset.preferredLanguageCode?.trim()?.takeIf { it.isNotEmpty() }
+        ?: TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD
+    return VoiceProfile(
+      id = dedicatedVoiceProfileId(preset.id),
+      name = "${preset.name} • ${cfg.name}",
+      languageCode = language,
+      providerId = cfg.id,
+      remoteVoiceId = modelOrVoice,
+      pitch = clampPitch(preset.pitch),
+      rate = clampRate(preset.rate),
+      isBuiltIn = false,
+    )
+  }
+
+  fun mergeVoicesWithPresetDedicatedProfiles(
+    baseVoices: List<VoiceProfile>,
+    presets: List<VoicePreset>,
+  ): List<VoiceProfile> {
+    val filteredBase = baseVoices.filterNot { it.id.startsWith("preset_api_") }
+    val dedicated = presets.mapNotNull(::buildDedicatedVoiceProfile)
+    if (dedicated.isEmpty()) return filteredBase
+    return filteredBase + dedicated
+  }
+
+  /**
+   * Selects a built-in fallback voice prioritizing Bangla (`bn-BD` / `bn`) by default,
+   * or English first only when explicitly requested via [preferredLanguage].
+   */
+  fun resolveBanglaOrBestFallbackVoice(
+    availableVoices: List<VoiceProfile>,
+    preferredLanguage: String? = null,
+  ): VoiceProfile {
+    val builtInCandidates = availableVoices.filter { it.isBuiltIn }.ifEmpty { builtInPresetVoices }
+    val cleanPref = preferredLanguage?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (cleanPref.startsWith("en")) {
+      return builtInCandidates.firstOrNull {
+        it.languageCode.equals(TtsEngineConstants.DEFAULT_LANGUAGE_EN, ignoreCase = true)
+      }
+        ?: builtInCandidates.firstOrNull { it.languageCode.startsWith("en", ignoreCase = true) }
+        ?: builtInCandidates.firstOrNull { it.languageCode.startsWith("bn", ignoreCase = true) }
+        ?: builtInCandidates.first()
+    }
+    return builtInCandidates.firstOrNull {
+      it.languageCode.equals(TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD, ignoreCase = true)
+    }
+      ?: builtInCandidates.firstOrNull { it.languageCode.startsWith("bn", ignoreCase = true) }
+      ?: defaultBengaliVoice
+  }
 
   fun clampPitch(pitch: Float): Float =
     pitch.coerceIn(VoiceProfile.MIN_PITCH, VoiceProfile.MAX_PITCH)

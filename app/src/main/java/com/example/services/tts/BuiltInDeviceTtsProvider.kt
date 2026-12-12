@@ -315,8 +315,8 @@ class BuiltInDeviceTtsProvider(
               {
                 val lang = it.locale.language.lowercase(Locale.ROOT)
                 when (lang) {
-                  "en" -> 0
-                  "bn" -> 1
+                  "bn" -> 0
+                  "en" -> 1
                   else -> 2
                 }
               },
@@ -388,11 +388,6 @@ class BuiltInDeviceTtsProvider(
     val candidates =
       listOf(
         Triple(
-          TtsEngineConstants.DEFAULT_LANGUAGE_EN,
-          "Device English (US)",
-          ModelDefaults.defaultEnglishVoice.id,
-        ),
-        Triple(
           TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD,
           "Device Bengali (BD)",
           ModelDefaults.defaultBengaliVoice.id,
@@ -401,6 +396,11 @@ class BuiltInDeviceTtsProvider(
           TtsEngineConstants.DEFAULT_LANGUAGE_BN_IN,
           "Device Bengali (IN)",
           "builtin_bn_in",
+        ),
+        Triple(
+          TtsEngineConstants.DEFAULT_LANGUAGE_EN,
+          "Device English (US)",
+          ModelDefaults.defaultEnglishVoice.id,
         ),
       )
 
