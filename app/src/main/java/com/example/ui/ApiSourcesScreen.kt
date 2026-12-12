@@ -707,9 +707,11 @@ private fun CustomApiProviderCard(
         )
       }
 
+      val modelSummary = config.defaultModel.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+      val langSummary = config.defaultLanguageCode.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
       Text(
         text =
-          "${config.requestTemplateType.name} • ${config.timeoutMs}ms • " +
+          "${config.requestTemplateType.name}$modelSummary$langSummary • ${config.timeoutMs}ms • " +
             if (config.apiKey.isBlank()) "No API Key" else "Auth Key Set",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,

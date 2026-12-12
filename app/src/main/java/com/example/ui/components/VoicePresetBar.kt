@@ -226,7 +226,7 @@ private fun VoicePresetChip(
     preset.dedicatedApiConfig != null && preset.dedicatedApiConfig.baseUrl.isNotBlank()
   val hasLockedVoice =
     preset.lockVoiceAndApi &&
-      (hasDedicatedApi || !preset.preferredVoiceProfileId.isNullOrBlank())
+      (hasDedicatedApi || !preset.preferredVoiceProfileId.isNullOrBlank() || !preset.preferredProviderId.isNullOrBlank())
 
   val containerColor =
     if (isSelected) {

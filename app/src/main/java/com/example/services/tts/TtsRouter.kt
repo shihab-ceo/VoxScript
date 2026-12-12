@@ -67,21 +67,26 @@ class TtsRouter(
           provider.providerId == builtInProvider.providerId && index > 0 && fallbackDeviceVoice != null ->
             fallbackDeviceVoice.copy(pitch = pitch, rate = rate)
           provider.providerId == voiceProfile.providerId -> voiceProfile
-          else ->
-            // Adapt profile safely when falling back to another provider
+          else -> {
+            val fallbackConfig = orderedEnabledConfigs.firstOrNull { it.id == provider.providerId }
+            val isBuiltInFallback = provider.providerId == builtInProvider.providerId
             voiceProfile.copy(
               providerId = provider.providerId,
               remoteVoiceId =
-                if (provider.providerId == builtInProvider.providerId) {
+                if (isBuiltInFallback) {
                   null
                 } else {
-                  orderedEnabledConfigs
-                    .firstOrNull { it.id == provider.providerId }
-                    ?.defaultModel
-                    ?.takeIf { it.isNotBlank() }
+                  fallbackConfig?.defaultModel?.takeIf { it.isNotBlank() }
                 },
-              isBuiltIn = provider.providerId == builtInProvider.providerId,
+              modelId =
+                if (isBuiltInFallback) {
+                  null
+                } else {
+                  fallbackConfig?.defaultModel?.takeIf { it.isNotBlank() }
+                },
+              isBuiltIn = isBuiltInFallback,
             )
+          }
         }
 
       val result =

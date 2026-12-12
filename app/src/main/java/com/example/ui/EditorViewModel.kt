@@ -16,7 +16,9 @@ import com.example.services.audio.AudioExportResult
 import com.example.services.audio.CacheStats
 import com.example.services.audio.SavedExportResult
 import com.example.services.audio.SequentialPlaybackController
+import com.example.services.audio.StudioPreviewState
 import com.example.services.tts.ProviderTestResult
+import com.example.services.tts.TtsEngineConstants
 import com.example.services.tts.TtsRouter
 import com.example.services.tts.VoicePresetRepository
 import com.example.services.tts.WorkspaceAutoSaveRepository
@@ -113,11 +115,56 @@ class EditorViewModel(
 
   val segments: StateFlow<List<TextSegment>> = playbackController.segments
   val playbackState: StateFlow<PlaybackState> = playbackController.playbackState
+  val previewState: StateFlow<StudioPreviewState> = playbackController.previewState
   val cacheStats: StateFlow<CacheStats> = playbackController.cacheStats
+
+  private val _configuredProviders = MutableStateFlow<List<ApiProviderConfig>>(emptyList())
+  val configuredProviders: StateFlow<List<ApiProviderConfig>> = _configuredProviders.asStateFlow()
+
+  val activePreset: StateFlow<VoicePreset> =
+    combine(allPresets, _selectedPresetId) { presets, selId ->
+      presets.firstOrNull { it.id == selId }
+        ?: presets.firstOrNull { it.id == "preset_narrator" }
+        ?: presets.firstOrNull()
+        ?: ModelDefaults.builtInCharacterPresets.first()
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = ModelDefaults.builtInCharacterPresets.first(),
+    )
+
+  val detectedTagCount: StateFlow<Int> =
+    combine(_rawScriptText) { arr ->
+      SPEAKER_TAG_REGEX.findAll(arr[0]).count()
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = 0,
+    )
+
+  val isModifiedSinceRender: StateFlow<Boolean> =
+    combine(
+      previewState,
+      _rawScriptText,
+      activePreset,
+      segments,
+      _configuredProviders,
+    ) { preview, raw, preset, segs, providers ->
+      if (!preview.hasAudio) {
+        false
+      } else {
+        preview.renderedSignature != computeStudioSignature(raw, preset, segs, providers)
+      }
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = false,
+    )
 
   private val _manualSpeakerVoiceOverrides = MutableStateFlow<Map<String, String>>(emptyMap())
   private var rawDiscoveredVoices: List<VoiceProfile> = ModelDefaults.builtInPresetVoices
   private var currentProviderConfigs: List<ApiProviderConfig> = emptyList()
+  private var lastParsedRawText: String = DEFAULT_SAMPLE_SCRIPT
   private val _workspaceInitialized = MutableStateFlow(false)
 
   init {
@@ -186,6 +233,7 @@ class EditorViewModel(
         _parseMode.value = restoredMode
         _speakerToVoiceMap.value = snapshot.speakerToVoiceMap
         _selectedPresetId.value = snapshot.selectedPresetId
+        lastParsedRawText = snapshot.rawScriptText
         playbackController.updateSegments(validatedSegments)
         _selectedSegmentId.value =
           snapshot.selectedSegmentId
@@ -231,11 +279,13 @@ class EditorViewModel(
   }
 
   fun refreshVoicesAndProviders(configs: List<ApiProviderConfig>) {
-    currentProviderConfigs = configs
+    val sanitizedConfigs = configs.map(ModelDefaults::sanitize)
+    currentProviderConfigs = sanitizedConfigs
+    _configuredProviders.value = sanitizedConfigs
     viewModelScope.launch {
       val voices =
         withContext(Dispatchers.IO) {
-          runCatching { ttsRouter.getAllAvailableVoices(configs) }
+          runCatching { ttsRouter.getAllAvailableVoices(sanitizedConfigs) }
             .getOrDefault(ModelDefaults.builtInPresetVoices)
             .ifEmpty { ModelDefaults.builtInPresetVoices }
         }
@@ -367,6 +417,7 @@ class EditorViewModel(
 
   fun onScriptTextChanged(text: String) {
     _rawScriptText.value = text
+    playbackController.clearPreviewError()
   }
 
   fun onParseModeSelected(mode: ParseMode) {
@@ -379,16 +430,19 @@ class EditorViewModel(
     _rawScriptText.value = DEFAULT_SAMPLE_SCRIPT
     _parseMode.value = ParseMode.SPEAKER_TAGS
     _manualSpeakerVoiceOverrides.value = emptyMap()
+    playbackController.clearPreviewError()
     parseText()
   }
 
   fun clearScript() {
     playbackController.stop()
+    playbackController.stopPreview()
+    playbackController.clearPreviewError()
     _rawScriptText.value = ""
+    lastParsedRawText = ""
     _speakerToVoiceMap.value = emptyMap()
     _manualSpeakerVoiceOverrides.value = emptyMap()
     _selectedSegmentId.value = null
-    _selectedPresetId.value = null
     playbackController.updateSegments(emptyList())
   }
 
@@ -418,6 +472,7 @@ class EditorViewModel(
           presets = currentPresets,
         )
       }
+    lastParsedRawText = raw
     _speakerToVoiceMap.value = parsed.speakerToVoiceMap
     playbackController.updateSegments(parsed.segments)
     _selectedSegmentId.value =
@@ -425,7 +480,9 @@ class EditorViewModel(
         ?.takeIf { id -> parsed.segments.any { it.id == id } }
         ?: parsed.segments.firstOrNull()?.id
     val selectedSeg = parsed.segments.firstOrNull { it.id == _selectedSegmentId.value }
-    _selectedPresetId.value = selectedSeg?.appliedPresetId
+    if (selectedSeg?.appliedPresetId != null) {
+      _selectedPresetId.value = selectedSeg.appliedPresetId
+    }
     _isParsing.value = false
   }
 
@@ -439,12 +496,112 @@ class EditorViewModel(
     }
   }
 
+  private fun currentActivePresetSync(): VoicePreset {
+    val merged =
+      ModelDefaults.mergePresets(
+        ModelDefaults.builtInCharacterPresets,
+        _savedPresets.value,
+      )
+    val selId = _selectedPresetId.value
+    return merged.firstOrNull { it.id == selId }
+      ?: merged.firstOrNull { it.id == "preset_narrator" }
+      ?: merged.firstOrNull()
+      ?: ModelDefaults.builtInCharacterPresets.first()
+  }
+
+  fun selectStudioCharacter(preset: VoicePreset) {
+    _selectedPresetId.value = preset.id
+    playbackController.clearPreviewError()
+    if (segments.value.isNotEmpty()) {
+      applyPresetToSelectedSegment(preset)
+    }
+  }
+
+  fun updateActiveCharacterLanguage(languageCode: String) {
+    val current = currentActivePresetSync()
+    val normalized = languageCode.trim().takeIf { it.isNotEmpty() }
+    val updatedDedicated =
+      current.dedicatedApiConfig?.copy(defaultLanguageCode = normalized.orEmpty())
+    val updated =
+      current.copy(
+        preferredLanguageCode = normalized,
+        dedicatedApiConfig = updatedDedicated,
+      )
+    _selectedPresetId.value = updated.id
+    savePresetConfiguration(updated, applyToActiveSegment = true)
+  }
+
+  fun updateActiveCharacterModel(modelId: String) {
+    val current = currentActivePresetSync()
+    val cleanModel = modelId.trim().takeIf { it.isNotEmpty() }
+    val updatedDedicated =
+      current.dedicatedApiConfig?.copy(defaultModel = cleanModel.orEmpty())
+    val updated =
+      current.copy(
+        preferredModelName = cleanModel,
+        dedicatedApiConfig = updatedDedicated,
+      )
+    _selectedPresetId.value = updated.id
+    savePresetConfiguration(updated, applyToActiveSegment = true)
+  }
+
+  fun updateActiveCharacterVoice(voice: VoiceProfile) {
+    val current = currentActivePresetSync()
+    val resolvedLang =
+      current.preferredLanguageCode?.takeIf { it.isNotBlank() }
+        ?: voice.languageCode.takeIf { it.isNotBlank() }
+        ?: TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT
+    val resolvedModel =
+      voice.modelId?.takeIf { it.isNotBlank() }
+        ?: current.preferredModelName?.takeIf { it.isNotBlank() }
+    val updated =
+      current.copy(
+        preferredVoiceProfileId = voice.id,
+        preferredProviderId = voice.providerId,
+        preferredRemoteVoiceId = voice.remoteVoiceId,
+        preferredModelName = resolvedModel,
+        preferredLanguageCode = resolvedLang,
+        dedicatedApiConfig = null,
+        lockVoiceAndApi = true,
+        fallbackToDeviceOnError = voice.isBuiltIn,
+      )
+    _selectedPresetId.value = updated.id
+    savePresetConfiguration(updated, applyToActiveSegment = true)
+  }
+
+  fun updateActiveStudioTuning(
+    pitch: Float? = null,
+    rate: Float? = null,
+    pauseMs: Int? = null,
+    stability: Float? = null,
+    similarityBoost: Float? = null,
+    style: Float? = null,
+    useSpeakerBoost: Boolean? = null,
+  ) {
+    val current = currentActivePresetSync()
+    val updated =
+      current.copy(
+        pitch = pitch?.let(ModelDefaults::clampPitch) ?: current.pitch,
+        rate = rate?.let(ModelDefaults::clampRate) ?: current.rate,
+        pauseMs = pauseMs?.let(ModelDefaults::clampPauseMs) ?: current.pauseMs,
+        stability = stability?.coerceIn(0f, 1f) ?: current.stability,
+        similarityBoost = similarityBoost?.coerceIn(0f, 1f) ?: current.similarityBoost,
+        style = style?.coerceIn(0f, 1f) ?: current.style,
+        useSpeakerBoost = useSpeakerBoost ?: current.useSpeakerBoost,
+      )
+    _selectedPresetId.value = updated.id
+    savePresetConfiguration(updated, applyToActiveSegment = true)
+  }
+
   fun applyPresetToSelectedSegment(preset: VoicePreset) {
     val list = segments.value
     val target =
       list.firstOrNull { it.id == _selectedSegmentId.value }
         ?: list.firstOrNull()
-        ?: return
+        ?: run {
+          _selectedPresetId.value = preset.id
+          return
+        }
 
     _selectedSegmentId.value = target.id
     _selectedPresetId.value = preset.id
@@ -542,11 +699,14 @@ class EditorViewModel(
     val target =
       list.firstOrNull { it.id == _selectedSegmentId.value }
         ?: list.firstOrNull()
-        ?: return
-    val voice = _availableVoices.value.firstOrNull { it.id == target.voiceProfileId }
-    val pitch = target.pitchOverride ?: voice?.pitch ?: VoiceProfile.DEFAULT_PITCH
-    val rate = target.rateOverride ?: voice?.rate ?: VoiceProfile.DEFAULT_RATE
-    val pauseMs = target.pauseAfterMs
+    val currentPreset = currentActivePresetSync()
+    val targetVoiceId = target?.voiceProfileId ?: currentPreset.preferredVoiceProfileId
+    val voice =
+      targetVoiceId?.let { vid -> _availableVoices.value.firstOrNull { it.id == vid } }
+        ?: _availableVoices.value.firstOrNull()
+    val pitch = target?.pitchOverride ?: currentPreset.pitch
+    val rate = target?.rateOverride ?: currentPreset.rate
+    val pauseMs = target?.pauseAfterMs ?: currentPreset.pauseMs ?: TextSegment.DEFAULT_PAUSE_MS
 
     val preset =
       VoicePreset(
@@ -556,11 +716,22 @@ class EditorViewModel(
         pitch = pitch,
         rate = rate,
         pauseMs = pauseMs,
-        preferredVoiceProfileId = target.voiceProfileId,
-        preferredModelName = voice?.remoteVoiceId,
-        preferredProviderId = voice?.providerId,
-        preferredLanguageCode = voice?.languageCode,
+        preferredVoiceProfileId = targetVoiceId ?: voice?.id,
+        preferredModelName =
+          currentPreset.preferredModelName ?: voice?.modelId ?: voice?.remoteVoiceId,
+        preferredRemoteVoiceId =
+          currentPreset.preferredRemoteVoiceId ?: voice?.remoteVoiceId,
+        preferredProviderId =
+          currentPreset.preferredProviderId ?: voice?.providerId,
+        preferredLanguageCode =
+          currentPreset.preferredLanguageCode ?: voice?.languageCode,
         isBuiltIn = false,
+        dedicatedApiConfig = currentPreset.dedicatedApiConfig,
+        stability = currentPreset.stability,
+        similarityBoost = currentPreset.similarityBoost,
+        style = currentPreset.style,
+        useSpeakerBoost = currentPreset.useSpeakerBoost,
+        fallbackToDeviceOnError = currentPreset.fallbackToDeviceOnError,
       )
 
     val sanitized =
@@ -572,15 +743,17 @@ class EditorViewModel(
         lockVoiceAndApi = true,
       )
     _selectedPresetId.value = sanitized.id
-    val updated =
-      SegmentEditor.updateSegment(
-        segments = list,
-        segmentId = target.id,
-        appliedPresetId = sanitized.id,
-        appliedPresetName = sanitized.name,
-        appliedPresetIsCustom = true,
-      )
-    playbackController.updateSegments(updated)
+    if (target != null) {
+      val updated =
+        SegmentEditor.updateSegment(
+          segments = list,
+          segmentId = target.id,
+          appliedPresetId = sanitized.id,
+          appliedPresetName = sanitized.name,
+          appliedPresetIsCustom = true,
+        )
+      playbackController.updateSegments(updated)
+    }
 
     if (voicePresetRepository != null) {
       viewModelScope.launch {
@@ -607,6 +780,11 @@ class EditorViewModel(
       updatedPreset.dedicatedApiConfig
         ?.takeIf { it.baseUrl.isNotBlank() }
         ?.let(ModelDefaults::sanitize)
+    val cleanRemoteVoiceId =
+      updatedPreset.preferredRemoteVoiceId?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanModelName =
+      updatedPreset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: cleanDedicatedApi?.defaultModel?.takeIf { it.isNotBlank() }
     val sanitizedPreset =
       updatedPreset.copy(
         name = cleanName,
@@ -626,9 +804,14 @@ class EditorViewModel(
           } else {
             updatedPreset.preferredProviderId?.takeIf { it.isNotBlank() }
           },
-        preferredModelName =
-          updatedPreset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cleanDedicatedApi?.defaultModel?.takeIf { it.isNotBlank() },
+        preferredRemoteVoiceId = cleanRemoteVoiceId,
+        preferredModelName = cleanModelName,
+        preferredLanguageCode = updatedPreset.preferredLanguageCode?.trim()?.takeIf { it.isNotEmpty() },
+        stability = updatedPreset.stability.coerceIn(0f, 1f),
+        similarityBoost = updatedPreset.similarityBoost.coerceIn(0f, 1f),
+        style = updatedPreset.style.coerceIn(0f, 1f),
+        useSpeakerBoost = updatedPreset.useSpeakerBoost,
+        fallbackToDeviceOnError = updatedPreset.fallbackToDeviceOnError,
       )
 
     if (playbackState.value.isPaused) {
@@ -746,6 +929,41 @@ class EditorViewModel(
         withContext(Dispatchers.IO) {
           ttsRouter.testCustomProvider(ModelDefaults.sanitize(config.copy(enabled = true)))
         }
+      onResult(result)
+    }
+  }
+
+  /**
+   * Synthesizes and plays a live Bangla/English sample directly through the exact [preset]
+   * configuration (provider, voice ID, model ID, `language_code = bn`, and voice tuning) so
+   * users can verify natural human-like speech right from the character sheet.
+   */
+  fun previewPresetConfiguration(
+    preset: VoicePreset,
+    onResult: (ProviderTestResult) -> Unit,
+  ) {
+    viewModelScope.launch {
+      val lang = preset.preferredLanguageCode?.trim().orEmpty()
+      val sample =
+        if (lang.isEmpty() || lang.startsWith("bn", ignoreCase = true)) {
+          "হ্যালো, এটি ভক্সস্ক্রিপ্ট স্টুডিওর বাংলা ভয়েস প্রিভিউ।"
+        } else {
+          "Hello, this is a VoxScript Studio voice preview."
+        }
+      val sanitizedDedicated =
+        preset.dedicatedApiConfig
+          ?.takeIf { it.baseUrl.isNotBlank() }
+          ?.let(ModelDefaults::sanitize)
+      val preparedPreset =
+        preset.copy(
+          dedicatedApiConfig = sanitizedDedicated,
+          preferredRemoteVoiceId = preset.preferredRemoteVoiceId?.trim()?.takeIf { it.isNotEmpty() },
+          preferredModelName =
+            preset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
+              ?: sanitizedDedicated?.defaultModel?.takeIf { it.isNotBlank() },
+          preferredLanguageCode = lang.ifEmpty { TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT },
+        )
+      val result = playbackController.previewPreset(preparedPreset, sample)
       onResult(result)
     }
   }
@@ -1000,6 +1218,211 @@ class EditorViewModel(
     return dir
   }
 
+  /**
+   * Step 3 primary action: prepares current script text with selected Character + Model + Bangla (`bn`),
+   * renders the audio to a previewable file, and populates [previewState] for play/pause/scrubbing.
+   */
+  fun renderStudioAudio() {
+    if (previewState.value.isRendering || _isExporting.value) return
+    val raw = _rawScriptText.value.trim()
+    if (raw.isEmpty()) {
+      _exportEvents.tryEmit(ExportUiEvent.Error("Enter Bangla or English text in Step 1 first."))
+      return
+    }
+
+    viewModelScope.launch {
+      playbackController.clearPreviewError()
+      val hasSpeakerTags = SPEAKER_TAG_REGEX.containsMatchIn(raw)
+      val preset = currentActivePresetSync()
+
+      if (hasSpeakerTags) {
+        if (raw != lastParsedRawText || segments.value.isEmpty()) {
+          performParseInternal()
+        }
+      } else {
+        // Single-voice Studio flow: bind the raw text directly to the active Character + Model + Language
+        val mergedVoices =
+          ModelDefaults.mergeVoicesWithPresetDedicatedProfiles(
+            baseVoices = _availableVoices.value,
+            presets = listOf(preset),
+          )
+        _availableVoices.value = mergedVoices
+        val effectivePresets =
+          ModelDefaults.mergePresets(ModelDefaults.builtInCharacterPresets, _savedPresets.value)
+        playbackController.updateVoiceAndProviderContext(
+          voices = mergedVoices,
+          providers = currentProviderConfigs,
+          presets = effectivePresets,
+        )
+        val langHint =
+          if (VoiceMapper.containsSignificantBengali(raw)) {
+            TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD
+          } else {
+            null
+          }
+        val resolved =
+          ModelDefaults.resolveVoiceAndParamsForPreset(
+            preset = preset,
+            availableVoices = mergedVoices,
+            fallbackVoiceId = mergedVoices.firstOrNull()?.id ?: ModelDefaults.defaultBengaliVoice.id,
+            preferredLanguageHint = langHint,
+          )
+        val existingSeg = segments.value.firstOrNull()
+        val singleSegment =
+          TextSegment(
+            id = existingSeg?.id ?: "studio_seg_0",
+            index = 0,
+            speakerLabel = preset.name,
+            text = raw,
+            voiceProfileId = resolved.voiceProfileId,
+            pauseAfterMs = preset.pauseMs ?: TextSegment.DEFAULT_PAUSE_MS,
+            pitchOverride = resolved.pitch,
+            rateOverride = resolved.rate,
+            appliedPresetId = preset.id,
+            appliedPresetName = preset.name,
+            appliedPresetIsCustom = !preset.isBuiltIn,
+            status = SegmentStatus.PENDING,
+            cachedAudioPath = null,
+          )
+        lastParsedRawText = _rawScriptText.value
+        playbackController.updateSegments(listOf(singleSegment))
+        _selectedSegmentId.value = singleSegment.id
+      }
+
+      val currentSegs = segments.value
+      val latestPreset = currentActivePresetSync()
+      val signature =
+        computeStudioSignature(
+          rawText = _rawScriptText.value,
+          preset = latestPreset,
+          segments = currentSegs,
+          providers = currentProviderConfigs,
+        )
+      val renderedLabel =
+        if (hasSpeakerTags && currentSegs.size > 1) {
+          "${currentSegs.size} segments • Multi-Voice"
+        } else {
+          val resolvedVoice =
+            availableVoices.value.firstOrNull { it.id == currentSegs.firstOrNull()?.voiceProfileId }
+          val resolvedProvider =
+            preset.dedicatedApiConfig
+              ?: currentProviderConfigs.firstOrNull { it.id == resolvedVoice?.providerId }
+          val isElevenContext =
+            resolvedProvider?.requestTemplateType == com.example.models.RequestTemplateType.ELEVENLABS_COMPATIBLE ||
+              TtsEngineConstants.isElevenLabsUrl(resolvedProvider?.baseUrl) ||
+              resolvedVoice?.modelId?.startsWith("eleven_", ignoreCase = true) == true
+          val modelPart =
+            preset.preferredModelName?.takeIf {
+              it.isNotBlank() && (!isElevenContext || !TtsEngineConstants.isOpenAiPlaceholderModel(it))
+            }
+              ?: preset.dedicatedApiConfig?.defaultModel?.takeIf {
+                it.isNotBlank() && (!isElevenContext || !TtsEngineConstants.isOpenAiPlaceholderModel(it))
+              }
+              ?: resolvedVoice?.modelId?.takeIf {
+                it.isNotBlank() && (!isElevenContext || !TtsEngineConstants.isOpenAiPlaceholderModel(it))
+              }
+              ?: resolvedProvider?.defaultModel?.takeIf { it.isNotBlank() }
+              ?: resolvedVoice?.name?.substringBefore(" •")
+              ?: "Voice"
+          val langPart =
+            preset.preferredLanguageCode?.takeIf { it.isNotBlank() }
+              ?: TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT
+          "${preset.name} • $modelPart • $langPart"
+        }
+
+      val previewOut = File(resolveExportTempDir(), "voxscript_studio_preview.wav")
+      playbackController.renderStudioPreview(
+        outputFile = previewOut,
+        renderedLabel = renderedLabel,
+        signature = signature,
+      )
+    }
+  }
+
+  fun togglePreviewPlayPause() {
+    playbackController.togglePreviewPlayPause()
+  }
+
+  fun seekPreview(positionMs: Int) {
+    playbackController.seekPreview(positionMs)
+  }
+
+  fun stopPreview() {
+    playbackController.stopPreview()
+  }
+
+  fun downloadRenderedPreview() {
+    if (_isExporting.value) return
+    val currentPreview = previewState.value
+    val path = currentPreview.audioFilePath
+    if (path.isNullOrBlank()) {
+      _exportEvents.tryEmit(ExportUiEvent.Error("Render audio before downloading."))
+      return
+    }
+    val sourceFile = File(path)
+    if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+      _exportEvents.tryEmit(ExportUiEvent.Error("Rendered audio file missing. Please re-render."))
+      return
+    }
+
+    viewModelScope.launch {
+      _isExporting.value = true
+      try {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val presetSlug =
+          currentActivePresetSync().name
+            .replace(Regex("[^A-Za-z0-9]+"), "_")
+            .trim('_')
+            .ifBlank { "studio" }
+        publishExportFile(
+          sourceFile = sourceFile,
+          baseName = "voxscript_${presetSlug}_$stamp",
+          mimeType = currentPreview.mimeType,
+          successPrefix = "Audio saved",
+        )
+      } finally {
+        _isExporting.value = false
+      }
+    }
+  }
+
+  private fun computeStudioSignature(
+    rawText: String,
+    preset: VoicePreset,
+    segments: List<TextSegment>,
+    providers: List<ApiProviderConfig>,
+  ): String {
+    val segPart =
+      segments.joinToString("|") {
+        "${it.text}:${it.voiceProfileId}:${it.pitchOverride}:${it.rateOverride}:${it.pauseAfterMs}:${it.appliedPresetId}"
+      }
+    val provPart =
+      providers.joinToString("|") {
+        "${it.id}:${it.baseUrl}:${it.defaultModel}:${it.defaultLanguageCode}:${it.stability}:${it.similarityBoost}:${it.style}:${it.useSpeakerBoost}"
+      }
+    return listOf(
+      rawText.trim(),
+      preset.id,
+      preset.preferredVoiceProfileId.orEmpty(),
+      preset.preferredProviderId.orEmpty(),
+      preset.preferredRemoteVoiceId.orEmpty(),
+      preset.preferredModelName.orEmpty(),
+      preset.preferredLanguageCode.orEmpty(),
+      preset.pitch.toString(),
+      preset.rate.toString(),
+      preset.pauseMs?.toString().orEmpty(),
+      preset.stability.toString(),
+      preset.similarityBoost.toString(),
+      preset.style.toString(),
+      preset.useSpeakerBoost.toString(),
+      preset.dedicatedApiConfig?.baseUrl.orEmpty(),
+      preset.dedicatedApiConfig?.defaultModel.orEmpty(),
+      preset.dedicatedApiConfig?.defaultLanguageCode.orEmpty(),
+      segPart,
+      provPart,
+    ).joinToString("#")
+  }
+
   fun refreshCacheStats() {
     viewModelScope.launch {
       playbackController.refreshCacheStats()
@@ -1028,6 +1451,8 @@ class EditorViewModel(
   }
 
   companion object {
+    private val SPEAKER_TAG_REGEX = Regex("""\[([^\[\]\r\n]{1,64})\]\s*(?:[:\-–—]+\s*)?""")
+
     val DEFAULT_SAMPLE_SCRIPT =
       """
       [Narrator]: Welcome to VoxScript, your free multi-voice text-to-speech studio.

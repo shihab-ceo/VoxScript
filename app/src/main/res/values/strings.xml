@@ -94,12 +94,55 @@
     <string name="char_config_lang_en">English (en-US)</string>
     <string name="char_config_lang_auto">Auto</string>
     <string name="char_config_routing_label">Voice &amp; API Source</string>
-    <string name="char_config_mode_voice">Device / Saved Voice</string>
+    <string name="char_config_mode_voice">Saved Voice / API</string>
     <string name="char_config_mode_dedicated_api">Dedicated HTTP API</string>
     <string name="char_config_model_id_label">Voice / Model ID</string>
+    <string name="char_config_voice_id_label">Voice ID (e.g. ElevenLabs ID)</string>
+    <string name="char_config_tts_model_label">TTS Model ID</string>
     <string name="char_config_test_api">Test API</string>
+    <string name="char_config_preview_voice">Test / Preview Voice</string>
+    <string name="char_config_previewing_voice">Synthesizing preview…</string>
     <string name="char_config_reset_default">Reset</string>
     <string name="action_configure_preset">Configure character API &amp; voice</string>
     <string name="badge_locked_api">Locked API</string>
     <string name="badge_locked_voice">Locked</string>
+    <string name="lang_bn_short">Bangla (bn)</string>
+    <string name="lang_bn_bd">Bangla (bn-BD)</string>
+    <string name="elevenlabs_settings_title">ElevenLabs Voice Settings</string>
+    <string name="elevenlabs_speaker_boost">Use Speaker Boost</string>
+    <string name="char_config_fallback_title">Device Fallback on API Error</string>
+    <string name="char_config_fallback_hint">If off, API errors stop with a clear message instead of robotic device voice fallback.</string>
+    <string name="api_default_lang_label">Default Language (Sent to API)</string>
+    <string name="api_model_selector_label">TTS Model Selector</string>
+
+    <string name="step_1_badge">01</string>
+    <string name="step_1_title">Text &amp; Script</string>
+    <string name="step_1_placeholder">এখানে বাংলা বা ইংরেজি টেক্সট লিখুন…\n(Optional multi-voice: [Narrator]: … [Male]: …)</string>
+    <string name="step_1_single_voice_mode">Single Voice Mode</string>
+    <string name="step_1_multi_voice_mode">Multi-Voice (%1$d tags)</string>
+    <string name="step_1_char_count">%1$d chars</string>
+
+    <string name="step_2_badge">02</string>
+    <string name="step_2_title">Character &amp; Model</string>
+    <string name="step_2_fine_tune_title">Fine-Tune Voice &amp; Timing</string>
+    <string name="step_2_voice_source_label">Voice Source</string>
+    <string name="step_2_model_label">Model ID</string>
+    <string name="step_2_lang_label">Language</string>
+    <string name="step_2_custom_model_hint">Custom ID</string>
+
+    <string name="step_3_badge">03</string>
+    <string name="step_3_title">Render &amp; Output</string>
+    <string name="action_render_audio">Render Audio</string>
+    <string name="action_rerender_audio">Re-render Audio</string>
+    <string name="status_modified_rerender">Modified — tap Re-render to update preview</string>
+    <string name="status_outdated_badge">Outdated</string>
+    <string name="status_ready_badge">Ready</string>
+    <string name="preview_player_title">Preview Output</string>
+    <string name="action_modify">Modify</string>
+    <string name="action_download_audio">Download</string>
+    <string name="action_downloading">Saving…</string>
+    <string name="action_fix_settings">API &amp; Voices</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_voice_api_configure">Voice / API Configure</string>
+    <string name="timeline_expand_title">Multi-Voice Timeline (%1$d)</string>
 </resources>

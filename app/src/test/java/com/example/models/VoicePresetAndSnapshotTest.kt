@@ -219,6 +219,44 @@ class VoicePresetAndSnapshotTest {
     val segRestored = ModelJsonSerializer.textSegmentFromJson(ModelJsonSerializer.toJson(segWithFallback))
     assertEquals(segWithFallback, segRestored)
   }
+
+  @Test
+  fun `elevenlabs preset separates remoteVoiceId from modelId and preserves tuning fields in Moshi`() {
+    val elevenPreset =
+      ModelDefaults.builtInCharacterPresets.first { it.id == "preset_narrator" }.copy(
+        preferredProviderId = "eleven_1",
+        preferredRemoteVoiceId = "21m00Tcm4TlvDq8ikWAM",
+        preferredModelName = "eleven_v4",
+        preferredLanguageCode = "bn",
+        stability = 0.62f,
+        similarityBoost = 0.88f,
+        style = 0.15f,
+        useSpeakerBoost = false,
+        fallbackToDeviceOnError = false,
+        dedicatedApiConfig =
+          ApiProviderConfig(
+            id = "preset_cfg_narrator",
+            name = "ElevenLabs",
+            baseUrl = "https://api.elevenlabs.io",
+            endpointPath = "/v1/text-to-speech/{voice_id}",
+            defaultModel = "eleven_v4",
+            defaultLanguageCode = "bn",
+          ),
+      )
+
+    val restored =
+      ModelJsonSerializer.voicePresetsFromJson(ModelJsonSerializer.voicePresetsToJson(listOf(elevenPreset))).single()
+    assertEquals(elevenPreset, restored)
+
+    val builtVoice = ModelDefaults.buildDedicatedVoiceProfile(restored)!!
+    assertEquals("21m00Tcm4TlvDq8ikWAM", builtVoice.remoteVoiceId)
+    assertEquals("eleven_v4", builtVoice.modelId)
+    assertEquals("bn", builtVoice.languageCode)
+    assertEquals(0.62f, builtVoice.stability, 0.001f)
+    assertEquals(0.88f, builtVoice.similarityBoost, 0.001f)
+    assertEquals(0.15f, builtVoice.style, 0.001f)
+    assertEquals(false, builtVoice.useSpeakerBoost)
+  }
 }
 
 

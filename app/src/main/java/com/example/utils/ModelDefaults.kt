@@ -1,6 +1,7 @@
 package com.example.utils
 
 import com.example.models.ApiProviderConfig
+import com.example.models.RequestTemplateType
 import com.example.models.TextSegment
 import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
@@ -246,6 +247,11 @@ object ModelDefaults {
         .orEmpty()
     val targetLangPrimary = targetLangTag.substringBefore("-").lowercase(Locale.ROOT)
 
+    val isPresetLockedToDevice =
+      preset.preferredProviderId == TtsEngineConstants.BUILT_IN_PROVIDER_ID ||
+        (!preset.preferredVoiceProfileId.isNullOrBlank() &&
+          availableVoices.firstOrNull { it.id == preset.preferredVoiceProfileId }?.isBuiltIn == true)
+
     var bestVoice: VoiceProfile? = null
     var bestScore = Int.MIN_VALUE
     var matchedSpecialized = false
@@ -263,10 +269,23 @@ object ModelDefaults {
         score += if (preset.lockVoiceAndApi) 600 else 300
       }
 
+      val remoteVoiceHint = preset.preferredRemoteVoiceId?.trim()?.takeIf { it.isNotEmpty() }
+      if (remoteVoiceHint != null) {
+        val remote = voice.remoteVoiceId.orEmpty()
+        if (remote.equals(remoteVoiceHint, ignoreCase = true) ||
+          voice.id.contains(remoteVoiceHint, ignoreCase = true)
+        ) {
+          score += 700
+          specializedHit = true
+        }
+      }
+
       val modelHint = preset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
       if (modelHint != null) {
         val remote = voice.remoteVoiceId.orEmpty()
-        if (remote.equals(modelHint, ignoreCase = true) ||
+        val voiceModel = voice.modelId.orEmpty()
+        if (voiceModel.equals(modelHint, ignoreCase = true) ||
+          remote.equals(modelHint, ignoreCase = true) ||
           voice.id.contains(modelHint, ignoreCase = true) ||
           voice.name.contains(modelHint, ignoreCase = true)
         ) {
@@ -312,7 +331,9 @@ object ModelDefaults {
           voice.name.contains("neural", ignoreCase = true) ||
           voice.name.contains("hq", ignoreCase = true) ||
           voice.name.contains("studio", ignoreCase = true)
-      if (isHighQualityOrCustom) {
+      if (!voice.isBuiltIn && !isPresetLockedToDevice) {
+        score += 320
+      } else if (isHighQualityOrCustom) {
         score += 40
       }
 
@@ -372,21 +393,87 @@ object ModelDefaults {
     val rawCfg = preset.dedicatedApiConfig ?: return null
     if (rawCfg.baseUrl.isBlank()) return null
     val cfg = sanitize(rawCfg)
-    val modelOrVoice =
+    val resolvedVoiceId =
+      if (cfg.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE) {
+        preset.preferredRemoteVoiceId?.trim()?.takeIf { it.isNotEmpty() }
+      } else {
+        preset.preferredRemoteVoiceId?.trim()?.takeIf { it.isNotEmpty() }
+          ?: preset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
+          ?: cfg.defaultModel.trim().takeIf { it.isNotEmpty() }
+      }
+    val resolvedModelId =
       preset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
         ?: cfg.defaultModel.trim().takeIf { it.isNotEmpty() }
     val language =
       preset.preferredLanguageCode?.trim()?.takeIf { it.isNotEmpty() }
-        ?: TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD
+        ?: cfg.defaultLanguageCode.trim().takeIf { it.isNotEmpty() }
+        ?: TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT
     return VoiceProfile(
       id = dedicatedVoiceProfileId(preset.id),
       name = "${preset.name} • ${cfg.name}",
       languageCode = language,
       providerId = cfg.id,
-      remoteVoiceId = modelOrVoice,
+      remoteVoiceId = resolvedVoiceId,
       pitch = clampPitch(preset.pitch),
       rate = clampRate(preset.rate),
       isBuiltIn = false,
+      modelId = resolvedModelId,
+      stability = preset.stability.coerceIn(0f, 1f),
+      similarityBoost = preset.similarityBoost.coerceIn(0f, 1f),
+      style = preset.style.coerceIn(0f, 1f),
+      useSpeakerBoost = preset.useSpeakerBoost,
+    )
+  }
+
+  /**
+   * Applies locked character-level overrides (remote Voice ID, Model ID, Bangla `bn` language,
+   * and ElevenLabs voice settings) onto a resolved provider or device [VoiceProfile].
+   */
+  fun applyPresetOverridesToVoice(
+    preset: VoicePreset,
+    baseVoice: VoiceProfile,
+    providerConfig: ApiProviderConfig? = null,
+  ): VoiceProfile {
+    if (baseVoice.isBuiltIn) {
+      val lang = preset.preferredLanguageCode?.trim()?.takeIf { it.isNotEmpty() } ?: baseVoice.languageCode
+      return baseVoice.copy(
+        languageCode = lang,
+        pitch = clampPitch(preset.pitch),
+        rate = clampRate(preset.rate),
+      )
+    }
+    val isElevenContext =
+      providerConfig?.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE ||
+        TtsEngineConstants.isElevenLabsUrl(providerConfig?.baseUrl) ||
+        baseVoice.modelId?.startsWith("eleven_", ignoreCase = true) == true
+    val presetModelCandidate =
+      preset.preferredModelName?.trim()?.takeIf { candidate ->
+        candidate.isNotEmpty() && (!isElevenContext || !TtsEngineConstants.isOpenAiPlaceholderModel(candidate))
+      }
+    val resolvedVoiceId =
+      preset.preferredRemoteVoiceId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: baseVoice.remoteVoiceId
+    val resolvedModelId =
+      presetModelCandidate
+        ?: baseVoice.modelId?.takeIf { !isElevenContext || !TtsEngineConstants.isOpenAiPlaceholderModel(it) }
+        ?: providerConfig?.defaultModel?.trim()?.takeIf {
+          it.isNotEmpty() && (!isElevenContext || !TtsEngineConstants.isOpenAiPlaceholderModel(it))
+        }
+        ?: if (isElevenContext) TtsEngineConstants.ELEVENLABS_DEFAULT_MODEL else null
+    val resolvedLang =
+      preset.preferredLanguageCode?.trim()?.takeIf { it.isNotEmpty() }
+        ?: providerConfig?.defaultLanguageCode?.trim()?.takeIf { it.isNotEmpty() }
+        ?: baseVoice.languageCode
+    return baseVoice.copy(
+      remoteVoiceId = resolvedVoiceId,
+      modelId = resolvedModelId,
+      languageCode = resolvedLang,
+      pitch = clampPitch(preset.pitch),
+      rate = clampRate(preset.rate),
+      stability = preset.stability.coerceIn(0f, 1f),
+      similarityBoost = preset.similarityBoost.coerceIn(0f, 1f),
+      style = preset.style.coerceIn(0f, 1f),
+      useSpeakerBoost = preset.useSpeakerBoost,
     )
   }
 
@@ -452,17 +539,60 @@ object ModelDefaults {
       rateOverride = segment.rateOverride?.let(::clampRate),
     )
 
-  fun sanitize(config: ApiProviderConfig): ApiProviderConfig =
-    config.copy(
-      name = config.name.trim().ifEmpty { "Custom API" },
-      baseUrl = config.baseUrl.trim().trimEnd('/'),
-      endpointPath =
+  fun sanitize(config: ApiProviderConfig): ApiProviderConfig {
+    val isEleven =
+      config.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE ||
+        TtsEngineConstants.isElevenLabsUrl(config.baseUrl)
+    val effectiveTemplate =
+      if (isEleven) RequestTemplateType.ELEVENLABS_COMPATIBLE else config.requestTemplateType
+    val normalizedBase =
+      TtsEngineConstants.normalizeBaseUrlForTemplate(
+        rawBaseUrl = config.baseUrl,
+        isElevenLabs = isEleven,
+      )
+    val normalizedEndpoint =
+      if (isEleven) {
+        TtsEngineConstants.normalizeElevenLabsEndpointPath(config.endpointPath)
+      } else {
         config.endpointPath.trim().let { path ->
           if (path.isEmpty() || path.startsWith("/")) path else "/$path"
-        },
+        }
+      }
+    val rawHeader = config.authHeaderName.trim()
+    val effectiveAuthHeader =
+      if (isEleven && (rawHeader.isEmpty() || rawHeader.equals("Authorization", ignoreCase = true))) {
+        "xi-api-key"
+      } else {
+        rawHeader
+      }
+    val effectiveAuthPrefix =
+      if (isEleven && (rawHeader.isEmpty() || rawHeader.equals("Authorization", ignoreCase = true))) {
+        ""
+      } else {
+        config.authPrefix.trim()
+      }
+    val effectiveModel =
+      if (isEleven && (config.defaultModel.isBlank() || TtsEngineConstants.isOpenAiPlaceholderModel(config.defaultModel))) {
+        TtsEngineConstants.ELEVENLABS_DEFAULT_MODEL
+      } else {
+        config.defaultModel.trim()
+      }
+    return config.copy(
+      name = config.name.trim().ifEmpty { if (isEleven) "ElevenLabs" else "Custom API" },
+      baseUrl = normalizedBase,
+      endpointPath = normalizedEndpoint,
+      authHeaderName = effectiveAuthHeader,
+      authPrefix = effectiveAuthPrefix,
+      defaultModel = effectiveModel,
+      requestTemplateType = effectiveTemplate,
       priority = config.priority.coerceAtLeast(1),
       timeoutMs = config.timeoutMs.coerceIn(2_000L, 60_000L),
+      defaultLanguageCode = config.defaultLanguageCode.trim(),
+      stability = config.stability.coerceIn(0f, 1f),
+      similarityBoost = config.similarityBoost.coerceIn(0f, 1f),
+      style = config.style.coerceIn(0f, 1f),
     )
+  }
 
   private val CAMEL_CASE_REGEX = Regex("([a-z0-9])([A-Z])")
   private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")

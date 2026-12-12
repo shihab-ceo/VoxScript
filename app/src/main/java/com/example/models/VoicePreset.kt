@@ -24,4 +24,10 @@ data class VoicePreset(
   val isBuiltIn: Boolean = false,
   val dedicatedApiConfig: ApiProviderConfig? = null,
   val lockVoiceAndApi: Boolean = true,
+  val preferredRemoteVoiceId: String? = null,
+  val stability: Float = VoiceProfile.DEFAULT_STABILITY,
+  val similarityBoost: Float = VoiceProfile.DEFAULT_SIMILARITY_BOOST,
+  val style: Float = VoiceProfile.DEFAULT_STYLE,
+  val useSpeakerBoost: Boolean = VoiceProfile.DEFAULT_SPEAKER_BOOST,
+  val fallbackToDeviceOnError: Boolean = true,
 )

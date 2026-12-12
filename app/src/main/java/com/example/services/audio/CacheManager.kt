@@ -49,24 +49,32 @@ class CacheManager(
     rate: Float,
     pitch: Float,
     characterProfileKey: String = "",
+    modelId: String? = null,
+    voiceSettingsKey: String = "",
   ): String {
     val normalizedText = text.trim().replace(multiWhitespaceRegex, " ")
     val normalizedLang = languageCode.trim().lowercase(Locale.US)
     val clampedRate = String.format(Locale.US, "%.2f", ModelDefaults.clampRate(rate))
     val clampedPitch = String.format(Locale.US, "%.2f", ModelDefaults.clampPitch(pitch))
 
-    val rawSignature =
-      listOf(
-          normalizedText,
-          normalizedLang,
-          providerId.trim(),
-          voiceId.trim(),
-          remoteVoiceId.orEmpty().trim(),
-          clampedRate,
-          clampedPitch,
-          characterProfileKey.trim(),
-        )
-        .joinToString(separator = "|")
+    val parts =
+      mutableListOf(
+        normalizedText,
+        normalizedLang,
+        providerId.trim(),
+        voiceId.trim(),
+        remoteVoiceId.orEmpty().trim(),
+        clampedRate,
+        clampedPitch,
+        characterProfileKey.trim(),
+      )
+    val cleanModel = modelId.orEmpty().trim()
+    val cleanSettings = voiceSettingsKey.trim()
+    if (cleanModel.isNotEmpty() || cleanSettings.isNotEmpty()) {
+      parts.add(cleanModel)
+      parts.add(cleanSettings)
+    }
+    val rawSignature = parts.joinToString(separator = "|")
 
     val digest =
       MessageDigest.getInstance("SHA-256").digest(rawSignature.toByteArray(Charsets.UTF_8))
@@ -81,8 +89,26 @@ class CacheManager(
     segment: TextSegment,
     voiceProfile: VoiceProfile,
     characterProfileKey: String = segment.appliedPresetId.orEmpty(),
-  ): String =
-    computeCacheKey(
+  ): String {
+    val isDefaultTuning =
+      voiceProfile.stability == VoiceProfile.DEFAULT_STABILITY &&
+        voiceProfile.similarityBoost == VoiceProfile.DEFAULT_SIMILARITY_BOOST &&
+        voiceProfile.style == VoiceProfile.DEFAULT_STYLE &&
+        voiceProfile.useSpeakerBoost == VoiceProfile.DEFAULT_SPEAKER_BOOST
+    val settingsKey =
+      if (voiceProfile.isBuiltIn || isDefaultTuning) {
+        ""
+      } else {
+        String.format(
+          Locale.US,
+          "%.2f|%.2f|%.2f|%s",
+          voiceProfile.stability,
+          voiceProfile.similarityBoost,
+          voiceProfile.style,
+          voiceProfile.useSpeakerBoost,
+        )
+      }
+    return computeCacheKey(
       text = segment.text,
       languageCode = voiceProfile.languageCode,
       voiceId = voiceProfile.id,
@@ -91,7 +117,10 @@ class CacheManager(
       rate = segment.rateOverride ?: voiceProfile.rate,
       pitch = segment.pitchOverride ?: voiceProfile.pitch,
       characterProfileKey = characterProfileKey,
+      modelId = voiceProfile.modelId,
+      voiceSettingsKey = settingsKey,
     )
+  }
 
   /** Returns an existing non-empty cached audio file for [cacheKey], or null if missing. */
   suspend fun getCachedFile(cacheKey: String): File? =

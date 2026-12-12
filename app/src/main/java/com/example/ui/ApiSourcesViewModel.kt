@@ -166,11 +166,17 @@ class ApiSourcesViewModel(
     val updatedPreset =
       targetPreset.copy(
         preferredVoiceProfileId = voice.id,
-        preferredModelName = voice.remoteVoiceId ?: targetPreset.preferredModelName,
+        preferredRemoteVoiceId = voice.remoteVoiceId ?: targetPreset.preferredRemoteVoiceId,
+        preferredModelName = voice.modelId ?: voice.remoteVoiceId ?: targetPreset.preferredModelName,
         preferredProviderId = voice.providerId,
         preferredLanguageCode = voice.languageCode,
         dedicatedApiConfig = null,
         lockVoiceAndApi = true,
+        stability = voice.stability,
+        similarityBoost = voice.similarityBoost,
+        style = voice.style,
+        useSpeakerBoost = voice.useSpeakerBoost,
+        fallbackToDeviceOnError = voice.isBuiltIn,
         subtitle = "$shortVoiceLabel • Locked",
       )
     viewModelScope.launch {

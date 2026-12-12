@@ -1,6 +1,7 @@
 package com.example.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -13,18 +14,21 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -39,20 +43,23 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -62,19 +69,21 @@ import com.example.models.VoiceProfile
 import com.example.services.audio.AudioDownloadManager
 import com.example.ui.components.CharacterPresetConfigDialog
 import com.example.ui.components.SaveCustomPresetDialog
-import com.example.ui.components.ScriptInputPanel
 import com.example.ui.components.SegmentCard
-import com.example.ui.components.StickyPlayerBar
+import com.example.ui.components.Step1ScriptCard
+import com.example.ui.components.Step2CharacterModelCard
+import com.example.ui.components.Step3RenderPreviewCard
 import com.example.ui.components.VoicePickerDialog
-import com.example.ui.components.VoicePresetBar
 import com.example.ui.components.studioBackdrop
 import com.example.ui.components.studioGlassCard
 import com.example.utils.ModelDefaults
+import kotlinx.coroutines.launch
 
 /**
- * Main Multi-Voice Studio Editor & Low-Resource Player screen.
- * Isolates state subscriptions into sub-composables so script typing, rotary dial scrubbing,
- * preset switching, and playback progress do not trigger unnecessary tree-wide recompositions.
+ * Clean, step-by-step dark audio studio workspace for VoxScript Studio:
+ * Step 1: Text & Bangla Script Input
+ * Step 2: Character Preset, Model & Language (`bn`) + Expandable Fine-Tuning
+ * Step 3: Render CTA -> Embedded Play/Pause/Scrub Preview Player -> Modify / Re-render -> Download
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,14 +96,29 @@ fun MultiVoiceEditorScreen(
   modifier: Modifier = Modifier,
 ) {
   var voicePickerTargetSegment by remember { mutableStateOf<TextSegment?>(null) }
+  var showStep2VoicePicker by remember { mutableStateOf(false) }
   var showSavePresetDialog by remember { mutableStateOf(false) }
   var configuringPreset by remember { mutableStateOf<VoicePreset?>(null) }
+  var showTimeline by rememberSaveable { mutableStateOf(false) }
 
   val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
+  val configuredProviders by viewModel.configuredProviders.collectAsStateWithLifecycle()
+  val presets by viewModel.allPresets.collectAsStateWithLifecycle()
+  val activePreset by viewModel.activePreset.collectAsStateWithLifecycle()
+  val rawText by viewModel.rawScriptText.collectAsStateWithLifecycle()
+  val detectedTagCount by viewModel.detectedTagCount.collectAsStateWithLifecycle()
   val segments by viewModel.segments.collectAsStateWithLifecycle()
   val selectedSegmentId by viewModel.selectedSegmentId.collectAsStateWithLifecycle()
+  val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+  val previewState by viewModel.previewState.collectAsStateWithLifecycle()
+  val isModifiedSinceRender by viewModel.isModifiedSinceRender.collectAsStateWithLifecycle()
+  val isExporting by viewModel.isExporting.collectAsStateWithLifecycle()
+
   val context = LocalContext.current
   val shareLabel = stringResource(R.string.action_share)
+  val listState = rememberLazyListState()
+  val scriptFocusRequester = remember { FocusRequester() }
+  val coroutineScope = rememberCoroutineScope()
 
   LaunchedEffect(viewModel) {
     viewModel.exportEvents.collect { event ->
@@ -123,13 +147,25 @@ fun MultiVoiceEditorScreen(
     }
   }
 
+  val onModifyAndFocus: () -> Unit = {
+    coroutineScope.launch {
+      runCatching { listState.animateScrollToItem(0) }
+      runCatching { scriptFocusRequester.requestFocus() }
+    }
+  }
+
   Scaffold(
     modifier = modifier
       .fillMaxSize()
       .studioBackdrop(),
     containerColor = Color.Transparent,
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
-    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    snackbarHost = {
+      SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = Modifier.navigationBarsPadding(),
+      )
+    },
     topBar = {
       TopAppBar(
         title = {
@@ -184,12 +220,6 @@ fun MultiVoiceEditorScreen(
           ),
       )
     },
-    bottomBar = {
-      StickyPlayerSlot(
-        viewModel = viewModel,
-        onOpenApiManager = onOpenApiManager,
-      )
-    },
   ) { innerPadding ->
     BoxWithConstraints(
       modifier = Modifier
@@ -198,58 +228,274 @@ fun MultiVoiceEditorScreen(
       contentAlignment = Alignment.TopCenter,
     ) {
       val isWideLayout = maxWidth >= 720.dp
+      val showMultiVoiceToggle = detectedTagCount > 0 || segments.size > 1
 
       if (isWideLayout) {
         Row(
           modifier = Modifier
             .widthIn(max = 1120.dp)
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
           horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
           Column(
             modifier = Modifier
-              .weight(0.42f)
+              .weight(0.52f)
               .fillMaxHeight()
               .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
           ) {
-            ScriptInputSlot(viewModel = viewModel)
-            VoicePresetSlot(
-              viewModel = viewModel,
-              onConfigurePreset = { configuringPreset = it },
-              onOpenSaveDialog = { showSavePresetDialog = true },
+            Step1ScriptCard(
+              rawText = rawText,
+              detectedTagCount = detectedTagCount,
+              focusRequester = scriptFocusRequester,
+              onTextChange = viewModel::onScriptTextChanged,
+              onLoadSampleClick = viewModel::loadSampleScript,
+              onClearClick = viewModel::clearScript,
+            )
+            Step2CharacterModelCard(
+              presets = presets,
+              activePreset = activePreset,
+              availableVoices = availableVoices,
+              configuredProviders = configuredProviders,
+              canSaveCustomPreset = true,
+              onSelectCharacter = viewModel::selectStudioCharacter,
+              onConfigureCharacter = { configuringPreset = it },
+              onOpenVoicePicker = { showStep2VoicePicker = true },
+              onOpenSavePresetDialog = { showSavePresetDialog = true },
+              onDeleteCustomPreset = viewModel::deleteCustomPreset,
+              onLanguageChange = viewModel::updateActiveCharacterLanguage,
+              onModelChange = viewModel::updateActiveCharacterModel,
+              onTuningChange = { pitch, rate, pauseMs, stability, similarity, style, boost ->
+                viewModel.updateActiveStudioTuning(
+                  pitch = pitch,
+                  rate = rate,
+                  pauseMs = pauseMs,
+                  stability = stability,
+                  similarityBoost = similarity,
+                  style = style,
+                  useSpeakerBoost = boost,
+                )
+              },
             )
           }
-          Box(
+
+          LazyColumn(
             modifier = Modifier
-              .weight(0.58f)
-              .fillMaxHeight(),
+              .weight(0.48f)
+              .fillMaxHeight()
+              .testTag("studio_output_column"),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
           ) {
-            SegmentListSlot(
-              viewModel = viewModel,
-              availableVoices = availableVoices,
-              includeScriptInputHeader = false,
-              includePresetBarHeader = false,
-              onConfigurePreset = { configuringPreset = it },
-              onOpenSavePresetDialog = { showSavePresetDialog = true },
-              onOpenVoicePicker = { segment -> voicePickerTargetSegment = segment },
-            )
+            item(key = "step_3_render_preview") {
+              Step3RenderPreviewCard(
+                previewState = previewState,
+                canRender = rawText.isNotBlank(),
+                isModifiedSinceRender = isModifiedSinceRender,
+                isExporting = isExporting,
+                onRenderClick = viewModel::renderStudioAudio,
+                onTogglePlayPause = viewModel::togglePreviewPlayPause,
+                onSeekTo = viewModel::seekPreview,
+                onModifyClick = onModifyAndFocus,
+                onDownloadClick = viewModel::downloadRenderedPreview,
+                onOpenApiManager = onOpenApiManager,
+                onOpenCharacterConfig = { configuringPreset = activePreset },
+              )
+            }
+
+            if (showMultiVoiceToggle) {
+              item(key = "timeline_toggle_header") {
+                MultiVoiceTimelineToggleCard(
+                  segmentCount = segments.size,
+                  expanded = showTimeline,
+                  onToggle = {
+                    if (!showTimeline && rawText.isNotBlank()) {
+                      viewModel.parseText()
+                    }
+                    showTimeline = !showTimeline
+                  },
+                )
+              }
+            }
+
+            if (showMultiVoiceToggle && showTimeline) {
+              itemsIndexed(
+                items = segments,
+                key = { _, seg -> seg.id },
+              ) { index, segment ->
+                val voiceLookup = remember(availableVoices) { availableVoices.associateBy { it.id } }
+                val fallbackVoice = availableVoices.firstOrNull() ?: ModelDefaults.defaultBengaliVoice
+                val assignedVoice = voiceLookup[segment.voiceProfileId] ?: fallbackVoice
+                SegmentCard(
+                  segment = segment,
+                  assignedVoice = assignedVoice,
+                  isCurrentSegment =
+                    playbackState.hasActiveSession && playbackState.currentSegmentIndex == index,
+                  isSelectedSegment =
+                    segment.id == selectedSegmentId || (selectedSegmentId == null && index == 0),
+                  isExporting = isExporting,
+                  canMergeNext = index < segments.lastIndex,
+                  onSelectSegment = { viewModel.selectSegment(segment.id) },
+                  onPlayClick = { viewModel.playFromSegment(index) },
+                  onDownloadClick = { viewModel.downloadSegment(segment.id) },
+                  onTextCommit = { newText -> viewModel.updateSegmentText(segment.id, newText) },
+                  onOpenVoicePicker = { voicePickerTargetSegment = segment },
+                  onPitchChange = { newPitch -> viewModel.updateSegmentPitch(segment.id, newPitch) },
+                  onRateChange = { newRate -> viewModel.updateSegmentRate(segment.id, newRate) },
+                  onPauseChange = { newPause -> viewModel.updateSegmentPause(segment.id, newPause) },
+                  onSplitClick = { viewModel.splitSegment(index) },
+                  onMergeNextClick = { viewModel.mergeSegmentWithNext(index) },
+                  onDeleteClick = { viewModel.removeSegment(index) },
+                )
+              }
+            }
           }
         }
       } else {
-        SegmentListSlot(
-          viewModel = viewModel,
-          availableVoices = availableVoices,
-          includeScriptInputHeader = true,
-          includePresetBarHeader = true,
-          onConfigurePreset = { configuringPreset = it },
-          onOpenSavePresetDialog = { showSavePresetDialog = true },
-          onOpenVoicePicker = { segment -> voicePickerTargetSegment = segment },
-          modifier = Modifier.widthIn(max = 620.dp),
-        )
+        val voiceLookup = remember(availableVoices) { availableVoices.associateBy { it.id } }
+        val fallbackVoice =
+          remember(availableVoices) {
+            availableVoices.firstOrNull() ?: ModelDefaults.defaultBengaliVoice
+          }
+
+        LazyColumn(
+          state = listState,
+          modifier = Modifier
+            .widthIn(max = 620.dp)
+            .fillMaxSize()
+            .navigationBarsPadding()
+            .testTag("studio_flow_list"),
+          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
+          verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+          item(key = "step_1_script") {
+            Step1ScriptCard(
+              rawText = rawText,
+              detectedTagCount = detectedTagCount,
+              focusRequester = scriptFocusRequester,
+              onTextChange = viewModel::onScriptTextChanged,
+              onLoadSampleClick = viewModel::loadSampleScript,
+              onClearClick = viewModel::clearScript,
+            )
+          }
+
+          item(key = "step_2_character_model") {
+            Step2CharacterModelCard(
+              presets = presets,
+              activePreset = activePreset,
+              availableVoices = availableVoices,
+              configuredProviders = configuredProviders,
+              canSaveCustomPreset = true,
+              onSelectCharacter = viewModel::selectStudioCharacter,
+              onConfigureCharacter = { configuringPreset = it },
+              onOpenVoicePicker = { showStep2VoicePicker = true },
+              onOpenSavePresetDialog = { showSavePresetDialog = true },
+              onDeleteCustomPreset = viewModel::deleteCustomPreset,
+              onLanguageChange = viewModel::updateActiveCharacterLanguage,
+              onModelChange = viewModel::updateActiveCharacterModel,
+              onTuningChange = { pitch, rate, pauseMs, stability, similarity, style, boost ->
+                viewModel.updateActiveStudioTuning(
+                  pitch = pitch,
+                  rate = rate,
+                  pauseMs = pauseMs,
+                  stability = stability,
+                  similarityBoost = similarity,
+                  style = style,
+                  useSpeakerBoost = boost,
+                )
+              },
+            )
+          }
+
+          item(key = "step_3_render_preview") {
+            Step3RenderPreviewCard(
+              previewState = previewState,
+              canRender = rawText.isNotBlank(),
+              isModifiedSinceRender = isModifiedSinceRender,
+              isExporting = isExporting,
+              onRenderClick = viewModel::renderStudioAudio,
+              onTogglePlayPause = viewModel::togglePreviewPlayPause,
+              onSeekTo = viewModel::seekPreview,
+              onModifyClick = onModifyAndFocus,
+              onDownloadClick = viewModel::downloadRenderedPreview,
+              onOpenApiManager = onOpenApiManager,
+              onOpenCharacterConfig = { configuringPreset = activePreset },
+            )
+          }
+
+          if (showMultiVoiceToggle) {
+            item(key = "timeline_toggle_header") {
+              MultiVoiceTimelineToggleCard(
+                segmentCount = segments.size,
+                expanded = showTimeline,
+                onToggle = {
+                  if (!showTimeline && rawText.isNotBlank()) {
+                    viewModel.parseText()
+                  }
+                  showTimeline = !showTimeline
+                },
+              )
+            }
+          }
+
+          if (showMultiVoiceToggle && showTimeline) {
+            itemsIndexed(
+              items = segments,
+              key = { _, seg -> seg.id },
+              contentType = { _, _ -> "segment_card" },
+            ) { index, segment ->
+              val assignedVoice = voiceLookup[segment.voiceProfileId] ?: fallbackVoice
+              val isCurrent =
+                playbackState.hasActiveSession && playbackState.currentSegmentIndex == index
+              val isSelected =
+                segment.id == selectedSegmentId || (selectedSegmentId == null && index == 0)
+
+              SegmentCard(
+                segment = segment,
+                assignedVoice = assignedVoice,
+                isCurrentSegment = isCurrent,
+                isSelectedSegment = isSelected,
+                isExporting = isExporting,
+                canMergeNext = index < segments.lastIndex,
+                onSelectSegment = { viewModel.selectSegment(segment.id) },
+                onPlayClick = { viewModel.playFromSegment(index) },
+                onDownloadClick = { viewModel.downloadSegment(segment.id) },
+                onTextCommit = { newText -> viewModel.updateSegmentText(segment.id, newText) },
+                onOpenVoicePicker = { voicePickerTargetSegment = segment },
+                onPitchChange = { newPitch -> viewModel.updateSegmentPitch(segment.id, newPitch) },
+                onRateChange = { newRate -> viewModel.updateSegmentRate(segment.id, newRate) },
+                onPauseChange = { newPause -> viewModel.updateSegmentPause(segment.id, newPause) },
+                onSplitClick = { viewModel.splitSegment(index) },
+                onMergeNextClick = { viewModel.mergeSegmentWithNext(index) },
+                onDeleteClick = { viewModel.removeSegment(index) },
+              )
+            }
+          }
+
+          item(key = "bottom_spacer") {
+            Spacer(modifier = Modifier.height(8.dp))
+          }
+        }
       }
     }
+  }
+
+  if (showStep2VoicePicker) {
+    val currentVoiceId =
+      activePreset.preferredVoiceProfileId
+        ?: availableVoices.firstOrNull()?.id
+        ?: ModelDefaults.defaultBengaliVoice.id
+    VoicePickerDialog(
+      voices = availableVoices,
+      selectedVoiceId = currentVoiceId,
+      onSelectVoice = { selected ->
+        viewModel.updateActiveCharacterVoice(selected)
+        showStep2VoicePicker = false
+      },
+      onDismiss = { showStep2VoicePicker = false },
+    )
   }
 
   voicePickerTargetSegment?.let { target ->
@@ -269,11 +515,12 @@ fun MultiVoiceEditorScreen(
       segments.firstOrNull { it.id == selectedSegmentId } ?: segments.firstOrNull()
     val voice =
       activeSegment?.let { seg -> availableVoices.firstOrNull { it.id == seg.voiceProfileId } }
+        ?: availableVoices.firstOrNull { it.id == activePreset.preferredVoiceProfileId }
         ?: availableVoices.firstOrNull()
-        ?: ModelDefaults.defaultEnglishVoice
-    val previewPitch = activeSegment?.pitchOverride ?: voice.pitch
-    val previewRate = activeSegment?.rateOverride ?: voice.rate
-    val previewPauseMs = activeSegment?.pauseAfterMs ?: TextSegment.DEFAULT_PAUSE_MS
+        ?: ModelDefaults.defaultBengaliVoice
+    val previewPitch = activePreset.pitch
+    val previewRate = activePreset.rate
+    val previewPauseMs = activePreset.pauseMs ?: TextSegment.DEFAULT_PAUSE_MS
 
     SaveCustomPresetDialog(
       previewPitch = previewPitch,
@@ -292,7 +539,9 @@ fun MultiVoiceEditorScreen(
     CharacterPresetConfigDialog(
       preset = presetToEdit,
       availableVoices = availableVoices,
+      configuredProviders = configuredProviders,
       onTestDedicatedApi = viewModel::testDedicatedPresetApi,
+      onPreviewPreset = viewModel::previewPresetConfiguration,
       onSavePreset = { updatedPreset ->
         viewModel.savePresetConfiguration(
           updatedPreset = updatedPreset,
@@ -315,213 +564,37 @@ fun MultiVoiceEditorScreen(
 }
 
 @Composable
-private fun ScriptInputSlot(
-  viewModel: EditorViewModel,
-  modifier: Modifier = Modifier,
+private fun MultiVoiceTimelineToggleCard(
+  segmentCount: Int,
+  expanded: Boolean,
+  onToggle: () -> Unit,
 ) {
-  val rawText by viewModel.rawScriptText.collectAsStateWithLifecycle()
-  val parseMode by viewModel.parseMode.collectAsStateWithLifecycle()
-  val isParsing by viewModel.isParsing.collectAsStateWithLifecycle()
-
-  ScriptInputPanel(
-    rawText = rawText,
-    parseMode = parseMode,
-    isParsing = isParsing,
-    onTextChange = viewModel::onScriptTextChanged,
-    onParseModeChange = viewModel::onParseModeSelected,
-    onParseClick = viewModel::parseText,
-    onLoadSampleClick = viewModel::loadSampleScript,
-    onClearClick = viewModel::clearScript,
-    modifier = modifier,
-  )
-}
-
-@Composable
-private fun VoicePresetSlot(
-  viewModel: EditorViewModel,
-  onConfigurePreset: (VoicePreset) -> Unit,
-  onOpenSaveDialog: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val presets by viewModel.allPresets.collectAsStateWithLifecycle()
-  val selectedPresetId by viewModel.selectedPresetId.collectAsStateWithLifecycle()
-  val segments by viewModel.segments.collectAsStateWithLifecycle()
-  val selectedSegmentId by viewModel.selectedSegmentId.collectAsStateWithLifecycle()
-
-  val targetSeg =
-    segments.firstOrNull { it.id == selectedSegmentId } ?: segments.firstOrNull()
-  val targetLabel =
-    targetSeg?.let { seg ->
-      val speaker = seg.speakerLabel.ifBlank { "Segment ${seg.index + 1}" }
-      stringResource(R.string.voice_presets_target_format, "#${seg.index + 1} $speaker")
-    }
-
-  VoicePresetBar(
-    presets = presets,
-    selectedPresetId = selectedPresetId,
-    targetSegmentLabel = targetLabel,
-    canSavePreset = targetSeg != null,
-    onSelectPreset = viewModel::applyPresetToSelectedSegment,
-    onConfigurePreset = onConfigurePreset,
-    onOpenSavePresetDialog = onOpenSaveDialog,
-    onDeleteCustomPreset = viewModel::deleteCustomPreset,
-    modifier = modifier,
-  )
-}
-
-@Composable
-private fun SegmentListSlot(
-  viewModel: EditorViewModel,
-  availableVoices: List<VoiceProfile>,
-  includeScriptInputHeader: Boolean,
-  includePresetBarHeader: Boolean,
-  onConfigurePreset: (VoicePreset) -> Unit,
-  onOpenSavePresetDialog: () -> Unit,
-  onOpenVoicePicker: (TextSegment) -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val segments by viewModel.segments.collectAsStateWithLifecycle()
-  val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
-  val selectedSegmentId by viewModel.selectedSegmentId.collectAsStateWithLifecycle()
-  val isExporting by viewModel.isExporting.collectAsStateWithLifecycle()
-
-  val voiceLookup =
-    remember(availableVoices) {
-      availableVoices.associateBy { it.id }
-    }
-  val fallbackVoice =
-    remember(availableVoices) {
-      availableVoices.firstOrNull() ?: ModelDefaults.defaultEnglishVoice
-    }
-
-  LazyColumn(
-    modifier = modifier
-      .fillMaxSize()
-      .testTag("segments_lazy_column"),
-    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
-  ) {
-    if (includeScriptInputHeader) {
-      item(key = "script_input_header", contentType = "input_panel") {
-        ScriptInputSlot(viewModel = viewModel)
-      }
-    }
-
-    if (includePresetBarHeader) {
-      item(key = "voice_preset_bar_header", contentType = "preset_bar") {
-        VoicePresetSlot(
-          viewModel = viewModel,
-          onConfigurePreset = onConfigurePreset,
-          onOpenSaveDialog = onOpenSavePresetDialog,
-        )
-      }
-    }
-
-    item(key = "segments_section_title", contentType = "section_header") {
-      Text(
-        text = stringResource(R.string.segments_header, segments.size),
-        style = MaterialTheme.typography.titleMedium,
-        fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onBackground,
-        modifier = Modifier.padding(top = 4.dp),
-      )
-    }
-
-    if (segments.isEmpty()) {
-      item(key = "empty_segments_state", contentType = "empty_state") {
-        EmptySegmentsStateCard()
-      }
-    } else {
-      itemsIndexed(
-        items = segments,
-        key = { _, seg -> seg.id },
-        contentType = { _, _ -> "segment_card" },
-      ) { index, segment ->
-        val assignedVoice = voiceLookup[segment.voiceProfileId] ?: fallbackVoice
-        val isCurrent =
-          playbackState.hasActiveSession && playbackState.currentSegmentIndex == index
-        val isSelected =
-          segment.id == selectedSegmentId || (selectedSegmentId == null && index == 0)
-
-        SegmentCard(
-          segment = segment,
-          assignedVoice = assignedVoice,
-          isCurrentSegment = isCurrent,
-          isSelectedSegment = isSelected,
-          isExporting = isExporting,
-          canMergeNext = index < segments.lastIndex,
-          onSelectSegment = { viewModel.selectSegment(segment.id) },
-          onPlayClick = { viewModel.playFromSegment(index) },
-          onDownloadClick = { viewModel.downloadSegment(segment.id) },
-          onTextCommit = { newText -> viewModel.updateSegmentText(segment.id, newText) },
-          onOpenVoicePicker = { onOpenVoicePicker(segment) },
-          onPitchChange = { newPitch -> viewModel.updateSegmentPitch(segment.id, newPitch) },
-          onRateChange = { newRate -> viewModel.updateSegmentRate(segment.id, newRate) },
-          onPauseChange = { newPause -> viewModel.updateSegmentPause(segment.id, newPause) },
-          onSplitClick = { viewModel.splitSegment(index) },
-          onMergeNextClick = { viewModel.mergeSegmentWithNext(index) },
-          onDeleteClick = { viewModel.removeSegment(index) },
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun StickyPlayerSlot(
-  viewModel: EditorViewModel,
-  onOpenApiManager: () -> Unit,
-) {
-  val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
-  val cacheStats by viewModel.cacheStats.collectAsStateWithLifecycle()
-  val segments by viewModel.segments.collectAsStateWithLifecycle()
-  val isExporting by viewModel.isExporting.collectAsStateWithLifecycle()
-
-  StickyPlayerBar(
-    playbackState = playbackState,
-    cacheStats = cacheStats,
-    hasSegments = segments.isNotEmpty(),
-    isExporting = isExporting,
-    onTogglePlayPause = viewModel::togglePlayPause,
-    onStop = viewModel::stopPlayback,
-    onSkipPrevious = viewModel::skipPrevious,
-    onSkipNext = viewModel::skipNext,
-    onExportFullScript = viewModel::exportFullScript,
-    onOpenApiManager = onOpenApiManager,
-  )
-}
-
-@Composable
-private fun EmptySegmentsStateCard() {
   Box(
     modifier = Modifier
       .fillMaxWidth()
-      .studioGlassCard(shape = RoundedCornerShape(18.dp))
-      .testTag("empty_segments_card"),
+      .studioGlassCard(shape = RoundedCornerShape(16.dp))
+      .minimumInteractiveComponentSize()
+      .clickable(onClick = onToggle)
+      .testTag("toggle_multi_voice_timeline"),
   ) {
-    Column(
-      modifier = Modifier.padding(24.dp),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.spacedBy(8.dp),
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-      Icon(
-        imageVector = Icons.Rounded.RecordVoiceOver,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(36.dp),
-      )
       Text(
-        text = stringResource(R.string.empty_segments_title),
-        style = MaterialTheme.typography.titleMedium,
+        text = stringResource(R.string.timeline_expand_title, segmentCount),
+        style = MaterialTheme.typography.titleSmall,
         fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface,
       )
-      Text(
-        text = stringResource(R.string.empty_segments_hint),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        textAlign = TextAlign.Center,
+      Icon(
+        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-      Spacer(modifier = Modifier.height(2.dp))
     }
   }
 }

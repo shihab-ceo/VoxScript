@@ -39,6 +39,20 @@ class CacheManagerTest {
     val kElder = cache.computeCacheKey(segElder, voice)
     assertNotEquals(k1, kMale)
     assertNotEquals(kMale, kElder)
+
+    val elevenV4 =
+      voice.copy(
+        id = "eleven_v1",
+        providerId = "eleven",
+        remoteVoiceId = "21m00",
+        languageCode = "bn",
+        isBuiltIn = false,
+        modelId = "eleven_v4",
+      )
+    val elevenV3 = elevenV4.copy(modelId = "eleven_v3")
+    val elevenTuned = elevenV4.copy(stability = 0.85f)
+    assertNotEquals(cache.computeCacheKey(seg, elevenV4), cache.computeCacheKey(seg, elevenV3))
+    assertNotEquals(cache.computeCacheKey(seg, elevenV4), cache.computeCacheKey(seg, elevenTuned))
   }
 
   @Test

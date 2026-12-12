@@ -1,12 +1,16 @@
 package com.example.services.audio
 
+import android.media.MediaMetadataRetriever
+import androidx.compose.runtime.Immutable
 import com.example.models.ApiProviderConfig
 import com.example.models.PlaybackState
 import com.example.models.SegmentStatus
 import com.example.models.TextSegment
 import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
+import com.example.services.tts.ProviderTestResult
 import com.example.services.tts.RoutedSynthesisOutcome
+import com.example.services.tts.TtsEngineConstants
 import com.example.services.tts.TtsErrorType
 import com.example.services.tts.TtsRouter
 import com.example.services.tts.TtsSynthesisResult
@@ -25,14 +29,33 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+@Immutable
+data class StudioPreviewState(
+  val audioFilePath: String? = null,
+  val mimeType: String = "audio/wav",
+  val durationMs: Int = 0,
+  val positionMs: Int = 0,
+  val isRendering: Boolean = false,
+  val isPlaying: Boolean = false,
+  val isPaused: Boolean = false,
+  val renderedLabel: String = "",
+  val renderedSignature: String = "",
+  val progressMessage: String = "",
+  val errorMessage: String? = null,
+) {
+  val hasAudio: Boolean
+    get() = !audioFilePath.isNullOrBlank()
+}
 
 /**
  * Sequential low-resource TTS queue & playback controller.
  * Processes 1-2 segments at a time (current + optional 1-segment lookahead),
  * uses [CacheManager] to avoid redundant synthesis, supports pause/resume/stop/skip,
- * respects per-segment [TextSegment.pauseAfterMs] silence gaps, and exposes a clean
- * [AudioStitcherExporter] hook for future audio export.
+ * respects per-segment [TextSegment.pauseAfterMs] silence gaps, provides a direct
+ * [StudioPreviewState] render/scrub/preview loop, and exposes [AudioStitcherExporter] for export.
  */
 class SequentialPlaybackController(
   private val ttsRouter: TtsRouter,
@@ -49,6 +72,9 @@ class SequentialPlaybackController(
   private val _playbackState = MutableStateFlow(PlaybackState())
   val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
+  private val _previewState = MutableStateFlow(StudioPreviewState())
+  val previewState: StateFlow<StudioPreviewState> = _previewState.asStateFlow()
+
   private val _cacheStats = MutableStateFlow(CacheStats())
   val cacheStats: StateFlow<CacheStats> = _cacheStats.asStateFlow()
 
@@ -57,6 +83,8 @@ class SequentialPlaybackController(
   private var characterPresets: List<VoicePreset> = ModelDefaults.builtInCharacterPresets
 
   private var queueJob: Job? = null
+  private var previewPlayJob: Job? = null
+  private var previewTickerJob: Job? = null
   private var prefetchJob: kotlinx.coroutines.Deferred<Unit>? = null
 
   @Volatile
@@ -109,6 +137,104 @@ class SequentialPlaybackController(
     }
   }
 
+  /**
+   * Tests and plays a live sample using the exact Character [preset] routing (Dedicated API or
+   * locked provider, Voice ID, Model ID, Language `bn`, and ElevenLabs tuning) with NO silent
+   * device fallback so configuration errors surface clearly.
+   */
+  suspend fun previewPreset(preset: VoicePreset, sampleText: String): ProviderTestResult {
+    stop()
+    val startMs = System.currentTimeMillis()
+    val dedicatedConfig =
+      preset.dedicatedApiConfig
+        ?.takeIf { it.baseUrl.isNotBlank() }
+        ?.let(ModelDefaults::sanitize)
+
+    val targetVoice =
+      if (dedicatedConfig != null) {
+        ModelDefaults.buildDedicatedVoiceProfile(preset)
+          ?: ModelDefaults.resolveBanglaOrBestFallbackVoice(availableVoices, preset.preferredLanguageCode)
+      } else {
+        val baseVoice =
+          resolveLockedPresetVoice(preset)
+            ?: availableVoices.firstOrNull { it.id == preset.preferredVoiceProfileId }
+            ?: run {
+              val resolved =
+                ModelDefaults.resolveVoiceAndParamsForPreset(
+                  preset = preset,
+                  availableVoices = availableVoices,
+                  fallbackVoiceId = availableVoices.firstOrNull()?.id ?: ModelDefaults.defaultBengaliVoice.id,
+                  preferredLanguageHint = preset.preferredLanguageCode,
+                )
+              availableVoices.firstOrNull { it.id == resolved.voiceProfileId }
+                ?: ModelDefaults.defaultBengaliVoice
+            }
+        val providerCfg = providerConfigs.firstOrNull { it.id == baseVoice.providerId }
+        ModelDefaults.applyPresetOverridesToVoice(preset, baseVoice, providerCfg)
+      }
+
+    val previewFile =
+      if (targetVoice.isBuiltIn) {
+        null
+      } else {
+        cacheManager.resolveTargetFile("preset_preview_${preset.id.hashCode()}").apply {
+          if (exists()) delete()
+        }
+      }
+
+    val outcome =
+      ttsRouter.synthesizeWithFallback(
+        text = sampleText,
+        voiceProfile = targetVoice,
+        providerConfigs = providerConfigs,
+        pitch = targetVoice.pitch,
+        rate = targetVoice.rate,
+        outputFile = previewFile,
+        allowFallbackToDevice = false,
+        dedicatedProviderConfig = dedicatedConfig,
+      )
+    val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+
+    return when (val res = outcome.result) {
+      is TtsSynthesisResult.SpokenDirectly ->
+        ProviderTestResult(
+          success = true,
+          providerId = targetVoice.providerId,
+          latencyMs = latency,
+          message = "Preview played via ${targetVoice.name.substringBefore(" •")} (${targetVoice.languageCode})",
+        )
+      is TtsSynthesisResult.AudioFile -> {
+        when (val playRes = audioPlayer.playFile(res.filePath)) {
+          AudioPlayResult.Completed, AudioPlayResult.Stopped -> {
+            val modelSuffix = targetVoice.modelId?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            ProviderTestResult(
+              success = true,
+              providerId = targetVoice.providerId,
+              latencyMs = latency,
+              message = "Preview played (${targetVoice.languageCode}$modelSuffix) in ${latency}ms",
+            )
+          }
+          is AudioPlayResult.Error ->
+            ProviderTestResult(
+              success = false,
+              providerId = targetVoice.providerId,
+              latencyMs = latency,
+              message = "Audio playback error: ${playRes.message}",
+              errorType = TtsErrorType.ENGINE_UNAVAILABLE,
+            )
+        }
+      }
+      is TtsSynthesisResult.Failure ->
+        ProviderTestResult(
+          success = false,
+          providerId = targetVoice.providerId,
+          latencyMs = latency,
+          message = res.message,
+          errorType = res.errorType,
+        )
+    }
+  }
+
   fun updateVoiceAndProviderContext(
     voices: List<VoiceProfile>,
     providers: List<ApiProviderConfig>,
@@ -157,6 +283,16 @@ class SequentialPlaybackController(
     cancelActiveJobs()
     pausedFlag = false
     currentActiveIndex = safeStart
+    _playbackState.value =
+      PlaybackState(
+        isPlaying = false,
+        isPaused = false,
+        isGenerating = true,
+        currentSegmentIndex = safeStart,
+        totalSegments = currentList.size,
+        progressMessage = "Synthesizing ${safeStart + 1}/${currentList.size}...",
+        lastError = null,
+      )
 
     queueJob =
       scope.launch {
@@ -317,20 +453,252 @@ class SequentialPlaybackController(
    * (1 segment at a time for low RAM/CPU), then stitches all segments and silence pauses
    * into a unified audio file via [exportHook].
    */
-  suspend fun exportFullScript(outputFile: File): AudioExportResult {
+  suspend fun exportFullScript(outputFile: File): AudioExportResult =
+    renderSegmentsToFile(outputFile = outputFile, onProgress = null)
+
+  /**
+   * Renders all current segments into [outputFile] and updates [previewState] so the user can
+   * immediately play, pause, scrub, modify & re-render, or download the approved output.
+   */
+  suspend fun renderStudioPreview(
+    outputFile: File,
+    renderedLabel: String,
+    signature: String,
+  ): AudioExportResult {
+    stop()
+    stopPreview()
+    _previewState.update {
+      it.copy(
+        isRendering = true,
+        isPlaying = false,
+        isPaused = false,
+        positionMs = 0,
+        progressMessage = "Rendering audio...",
+        errorMessage = null,
+      )
+    }
+
+    val result =
+      renderSegmentsToFile(
+        outputFile = outputFile,
+        onProgress = { msg ->
+          _previewState.update { it.copy(progressMessage = msg) }
+        },
+      )
+
+    when (result) {
+      is AudioExportResult.Success -> {
+        val duration = probeAudioDurationMs(File(result.outputFilePath)).coerceAtLeast(1_000)
+        _previewState.value =
+          StudioPreviewState(
+            audioFilePath = result.outputFilePath,
+            mimeType = result.mimeType,
+            durationMs = duration,
+            positionMs = 0,
+            isRendering = false,
+            isPlaying = false,
+            isPaused = false,
+            renderedLabel = renderedLabel,
+            renderedSignature = signature,
+            progressMessage = "Ready to preview",
+            errorMessage = null,
+          )
+      }
+      is AudioExportResult.Unavailable -> {
+        _previewState.update {
+          it.copy(
+            isRendering = false,
+            progressMessage = "Render unavailable",
+            errorMessage = result.reason,
+          )
+        }
+      }
+      is AudioExportResult.Failure -> {
+        _previewState.update {
+          it.copy(
+            isRendering = false,
+            progressMessage = "Render failed",
+            errorMessage = result.message,
+          )
+        }
+      }
+    }
+    return result
+  }
+
+  fun togglePreviewPlayPause() {
+    val current = _previewState.value
+    val path = current.audioFilePath ?: return
+    if (current.isRendering) return
+
+    when {
+      current.isPlaying -> {
+        audioPlayer.pause()
+        previewTickerJob?.cancel()
+        previewTickerJob = null
+        val capturedPos = audioPlayer.currentPositionMs().coerceAtLeast(current.positionMs)
+        _previewState.update {
+          it.copy(
+            isPlaying = false,
+            isPaused = true,
+            positionMs = capturedPos,
+            progressMessage = "Paused",
+          )
+        }
+      }
+      current.isPaused -> {
+        audioPlayer.seekTo(current.positionMs)
+        audioPlayer.resume()
+        _previewState.update {
+          it.copy(
+            isPlaying = true,
+            isPaused = false,
+            progressMessage = "Playing preview",
+          )
+        }
+        startPreviewTicker()
+      }
+      else -> {
+        val file = File(path)
+        if (!file.exists() || file.length() <= 0L) {
+          _previewState.update {
+            it.copy(errorMessage = "Rendered audio file is missing. Tap Render to regenerate.")
+          }
+          return
+        }
+        cancelActiveJobs()
+        val startAt =
+          if (current.durationMs > 0 && current.positionMs >= current.durationMs - 80) {
+            0
+          } else {
+            current.positionMs.coerceAtLeast(0)
+          }
+        _previewState.update {
+          it.copy(
+            isPlaying = true,
+            isPaused = false,
+            positionMs = startAt,
+            progressMessage = "Playing preview",
+            errorMessage = null,
+          )
+        }
+        startPreviewTicker()
+        previewPlayJob =
+          scope.launch {
+            val playRes = audioPlayer.playFileFrom(path, startAt)
+            previewTickerJob?.cancel()
+            previewTickerJob = null
+            when (playRes) {
+              AudioPlayResult.Completed -> {
+                _previewState.update {
+                  it.copy(
+                    isPlaying = false,
+                    isPaused = false,
+                    positionMs = 0,
+                    progressMessage = "Ready to preview",
+                  )
+                }
+              }
+              AudioPlayResult.Stopped -> {
+                _previewState.update {
+                  it.copy(
+                    isPlaying = false,
+                    isPaused = false,
+                  )
+                }
+              }
+              is AudioPlayResult.Error -> {
+                _previewState.update {
+                  it.copy(
+                    isPlaying = false,
+                    isPaused = false,
+                    errorMessage = playRes.message,
+                  )
+                }
+              }
+            }
+          }
+      }
+    }
+  }
+
+  fun seekPreview(positionMs: Int) {
+    val current = _previewState.value
+    if (!current.hasAudio) return
+    val maxDur = current.durationMs.coerceAtLeast(positionMs)
+    val clamped = positionMs.coerceIn(0, maxDur)
+    _previewState.update { it.copy(positionMs = clamped) }
+    if (current.isPlaying || current.isPaused) {
+      audioPlayer.seekTo(clamped)
+    }
+  }
+
+  fun stopPreview() {
+    previewTickerJob?.cancel()
+    previewTickerJob = null
+    previewPlayJob?.cancel()
+    previewPlayJob = null
+    if (_previewState.value.isPlaying || _previewState.value.isPaused) {
+      audioPlayer.stop()
+    }
+    _previewState.update {
+      it.copy(
+        isPlaying = false,
+        isPaused = false,
+        positionMs = 0,
+      )
+    }
+  }
+
+  fun clearPreviewError() {
+    _previewState.update { it.copy(errorMessage = null) }
+  }
+
+  private fun startPreviewTicker() {
+    previewTickerJob?.cancel()
+    previewTickerJob =
+      scope.launch {
+        while (isActive && _previewState.value.isPlaying) {
+          val livePos = audioPlayer.currentPositionMs()
+          val liveDur = audioPlayer.durationMs()
+          _previewState.update { state ->
+            val resolvedDur = if (liveDur > 0) liveDur else state.durationMs
+            val resolvedPos =
+              if (resolvedDur > 0) livePos.coerceIn(0, resolvedDur) else livePos.coerceAtLeast(0)
+            state.copy(
+              durationMs = resolvedDur,
+              positionMs = resolvedPos,
+            )
+          }
+          delay(100L)
+        }
+      }
+  }
+
+  private suspend fun renderSegmentsToFile(
+    outputFile: File,
+    onProgress: ((String) -> Unit)?,
+  ): AudioExportResult {
     val listSnapshot = _segments.value
     if (listSnapshot.isEmpty()) {
-      return AudioExportResult.Failure("Add and parse script text before exporting.")
+      return AudioExportResult.Failure("Enter script text before rendering.")
     }
 
     val exportables = ArrayList<ExportableSegmentAudio>(listSnapshot.size)
     for ((idx, seg) in listSnapshot.withIndex()) {
+      val stepMsg =
+        if (listSnapshot.size == 1) {
+          "Rendering audio..."
+        } else {
+          "Rendering ${idx + 1}/${listSnapshot.size}..."
+        }
+      onProgress?.invoke(stepMsg)
       _playbackState.update {
         it.copy(
           isGenerating = true,
           currentSegmentIndex = idx,
           totalSegments = listSnapshot.size,
-          progressMessage = "Rendering ${idx + 1}/${listSnapshot.size} for export...",
+          progressMessage = stepMsg,
           lastError = null,
         )
       }
@@ -341,7 +709,7 @@ class SequentialPlaybackController(
         _playbackState.update {
           it.copy(
             isGenerating = false,
-            progressMessage = "Export failed on segment ${idx + 1}",
+            progressMessage = "Render failed on segment ${idx + 1}",
             lastError = message,
           )
         }
@@ -357,10 +725,17 @@ class SequentialPlaybackController(
       )
     }
 
+    val stitchMsg =
+      if (exportables.size > 1) {
+        "Stitching ${exportables.size} segment(s)..."
+      } else {
+        "Finalizing audio..."
+      }
+    onProgress?.invoke(stitchMsg)
     _playbackState.update {
       it.copy(
         isGenerating = true,
-        progressMessage = "Stitching ${exportables.size} segment(s)...",
+        progressMessage = stitchMsg,
       )
     }
 
@@ -371,14 +746,36 @@ class SequentialPlaybackController(
         currentSegmentIndex = -1,
         progressMessage =
           when (result) {
-            is AudioExportResult.Success -> "Exported ${result.segmentCount} segment(s)"
+            is AudioExportResult.Success -> "Rendered ${result.segmentCount} segment(s)"
             is AudioExportResult.Unavailable -> result.reason
-            is AudioExportResult.Failure -> "Export failed"
+            is AudioExportResult.Failure -> "Render failed"
           },
         lastError = (result as? AudioExportResult.Failure)?.message,
       )
     }
     return result
+  }
+
+  private fun probeAudioDurationMs(file: File): Int {
+    if (!file.exists() || file.length() <= 0L) return 0
+    WavAudioTools.parseWavFile(file)?.let { wav ->
+      val frames = wav.pcm16Samples.size / wav.channels.coerceAtLeast(1)
+      if (wav.sampleRate > 0) {
+        return ((frames.toLong() * 1000L) / wav.sampleRate).toInt().coerceAtLeast(250)
+      }
+    }
+    return runCatching {
+      val retriever = MediaMetadataRetriever()
+      try {
+        retriever.setDataSource(file.absolutePath)
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+          ?.toIntOrNull()
+          ?.coerceAtLeast(250)
+          ?: 0
+      } finally {
+        runCatching { retriever.release() }
+      }
+    }.getOrDefault(0)
   }
 
   private suspend fun synthesizeForExportIfNeeded(segment: TextSegment): Pair<File?, String?> {
@@ -401,6 +798,7 @@ class SequentialPlaybackController(
         pitch = segment.pitchOverride ?: voice.pitch,
         rate = segment.rateOverride ?: voice.rate,
         outputFile = targetFile,
+        allowFallbackToDevice = routing.allowDeviceFallback,
         fallbackDeviceVoice = routing.fallbackDeviceVoice,
         dedicatedProviderConfig = routing.dedicatedProviderConfig,
       )
@@ -472,6 +870,7 @@ class SequentialPlaybackController(
               pitch = segment.pitchOverride ?: voice.pitch,
               rate = segment.rateOverride ?: voice.rate,
               outputFile = targetFile,
+              allowFallbackToDevice = routing.allowDeviceFallback,
               fallbackDeviceVoice = routing.fallbackDeviceVoice,
               dedicatedProviderConfig = routing.dedicatedProviderConfig,
             )
@@ -494,6 +893,12 @@ class SequentialPlaybackController(
                   errorMessage = null,
                   fallbackMessage = activeFallbackNote,
                 )
+                _playbackState.update {
+                  it.copy(
+                    progressMessage = "Fallback active • Segment ${index + 1}/${listSnapshot.size}",
+                    lastError = activeFallbackNote,
+                  )
+                }
               }
             }
             is TtsSynthesisResult.Failure -> {
@@ -556,6 +961,7 @@ class SequentialPlaybackController(
                 } else {
                   "Playing ${index + 1}/${_segments.value.size}"
                 },
+              lastError = activeFallbackNote,
             )
 
           when (val playResult = audioPlayer.playFile(cachedFile.absolutePath)) {
@@ -674,6 +1080,7 @@ class SequentialPlaybackController(
     val dedicatedProviderConfig: ApiProviderConfig?,
     val fallbackDeviceVoice: VoiceProfile,
     val characterCacheKey: String,
+    val allowDeviceFallback: Boolean,
   )
 
   private fun resolveRoutingForSegment(segment: TextSegment): SegmentRouting {
@@ -694,9 +1101,17 @@ class SequentialPlaybackController(
       }
 
     val voiceProfile =
-      lockedDedicatedVoice
-        ?: resolveLockedPresetVoice(linkedPreset)
-        ?: resolveVoice(segment)
+      if (lockedDedicatedVoice != null) {
+        lockedDedicatedVoice
+      } else {
+        val base = resolveLockedPresetVoice(linkedPreset) ?: resolveVoice(segment)
+        if (linkedPreset != null) {
+          val provCfg = providerConfigs.firstOrNull { it.id == base.providerId }
+          ModelDefaults.applyPresetOverridesToVoice(linkedPreset, base, provCfg)
+        } else {
+          base
+        }
+      }
 
     val textHasBengali = VoiceMapper.containsSignificantBengali(segment.text)
     val fallbackLanguage =
@@ -712,6 +1127,13 @@ class SequentialPlaybackController(
         listOf(
           linkedPreset.id,
           linkedPreset.lockVoiceAndApi.toString(),
+          linkedPreset.preferredRemoteVoiceId.orEmpty(),
+          linkedPreset.preferredModelName.orEmpty(),
+          linkedPreset.preferredLanguageCode.orEmpty(),
+          linkedPreset.stability.toString(),
+          linkedPreset.similarityBoost.toString(),
+          linkedPreset.style.toString(),
+          linkedPreset.useSpeakerBoost.toString(),
           dedicatedConfig?.baseUrl.orEmpty(),
           dedicatedConfig?.endpointPath.orEmpty(),
           dedicatedConfig?.requestTemplateType?.name.orEmpty(),
@@ -726,39 +1148,74 @@ class SequentialPlaybackController(
       dedicatedProviderConfig = dedicatedConfig,
       fallbackDeviceVoice = fallbackDeviceVoice,
       characterCacheKey = characterCacheKey,
+      allowDeviceFallback = linkedPreset?.fallbackToDeviceOnError ?: true,
     )
   }
 
   private fun resolveLockedPresetVoice(preset: VoicePreset?): VoiceProfile? {
     if (preset == null || !preset.lockVoiceAndApi) return null
-    val prefId = preset.preferredVoiceProfileId?.takeIf { it.isNotBlank() }
-    if (prefId != null) {
-      availableVoices.firstOrNull { it.id == prefId }?.let { return it }
-    }
     val providerId = preset.preferredProviderId?.takeIf { it.isNotBlank() }
+    val remoteHint = preset.preferredRemoteVoiceId?.takeIf { it.isNotBlank() }
     val modelName = preset.preferredModelName?.takeIf { it.isNotBlank() }
+    val prefId = preset.preferredVoiceProfileId?.takeIf { it.isNotBlank() }
+
+    if (prefId != null) {
+      availableVoices.firstOrNull { it.id == prefId }?.let { matched ->
+        val provCfg = providerConfigs.firstOrNull { it.id == matched.providerId }
+        return ModelDefaults.applyPresetOverridesToVoice(preset, matched, provCfg)
+      }
+    }
+
     if (providerId != null) {
       val matchingProviderVoices = availableVoices.filter { it.providerId == providerId }
-      if (modelName != null) {
+      val knownProvider = providerConfigs.firstOrNull { it.id == providerId }
+      if (remoteHint != null) {
+        matchingProviderVoices
+          .firstOrNull {
+            it.remoteVoiceId.equals(remoteHint, ignoreCase = true) ||
+              it.name.contains(remoteHint, ignoreCase = true)
+          }
+          ?.let { return ModelDefaults.applyPresetOverridesToVoice(preset, it, knownProvider) }
+      }
+      if (modelName != null && remoteHint == null) {
         matchingProviderVoices
           .firstOrNull {
             it.remoteVoiceId.equals(modelName, ignoreCase = true) ||
+              it.modelId.equals(modelName, ignoreCase = true) ||
               it.name.contains(modelName, ignoreCase = true)
           }
-          ?.let { return it }
+          ?.let { return ModelDefaults.applyPresetOverridesToVoice(preset, it, knownProvider) }
       }
-      matchingProviderVoices.firstOrNull()?.let { return it }
-      val knownProvider = providerConfigs.firstOrNull { it.id == providerId }
+      if (remoteHint == null) {
+        matchingProviderVoices.firstOrNull()?.let {
+          return ModelDefaults.applyPresetOverridesToVoice(preset, it, knownProvider)
+        }
+      }
       if (knownProvider != null) {
+        val resolvedRemote =
+          if (knownProvider.requestTemplateType == com.example.models.RequestTemplateType.ELEVENLABS_COMPATIBLE) {
+            remoteHint
+          } else {
+            remoteHint
+              ?: modelName
+              ?: knownProvider.defaultModel.ifBlank { null }
+          }
         return VoiceProfile(
-          id = prefId ?: "${providerId}_${modelName ?: "locked"}",
-          name = "${knownProvider.name}: ${modelName ?: preset.name}",
-          languageCode = preset.preferredLanguageCode?.ifBlank { null } ?: "bn-BD",
+          id = prefId ?: "${providerId}_${resolvedRemote ?: "locked"}",
+          name = "${knownProvider.name}: ${resolvedRemote ?: preset.name}",
+          languageCode =
+            preset.preferredLanguageCode?.ifBlank { null }
+              ?: knownProvider.defaultLanguageCode.ifBlank { TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT },
           providerId = providerId,
-          remoteVoiceId = modelName ?: knownProvider.defaultModel.ifBlank { null },
+          remoteVoiceId = resolvedRemote,
           pitch = preset.pitch,
           rate = preset.rate,
           isBuiltIn = false,
+          modelId = modelName ?: knownProvider.defaultModel.ifBlank { null },
+          stability = preset.stability,
+          similarityBoost = preset.similarityBoost,
+          style = preset.style,
+          useSpeakerBoost = preset.useSpeakerBoost,
         )
       }
     }
@@ -835,6 +1292,10 @@ class SequentialPlaybackController(
   }
 
   private fun cancelActiveJobs() {
+    previewTickerJob?.cancel()
+    previewTickerJob = null
+    previewPlayJob?.cancel()
+    previewPlayJob = null
     prefetchJob?.cancel()
     prefetchJob = null
     queueJob?.cancel()

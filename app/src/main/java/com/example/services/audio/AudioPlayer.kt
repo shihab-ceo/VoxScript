@@ -19,10 +19,16 @@ sealed interface AudioPlayResult {
  */
 interface SegmentAudioPlayer {
   suspend fun playFile(filePath: String): AudioPlayResult
+  suspend fun playFileFrom(filePath: String, startPositionMs: Int): AudioPlayResult = playFile(filePath)
   fun pause()
   fun resume()
   fun stop()
   fun release()
+  fun currentPositionMs(): Int = 0
+  fun durationMs(): Int = 0
+  fun isAudioPlaying(): Boolean = false
+  fun isAudioPaused(): Boolean = false
+  fun seekTo(positionMs: Int) = Unit
 }
 
 /**
@@ -39,7 +45,19 @@ class AndroidMediaPlayerAdapter : SegmentAudioPlayer {
   @Volatile
   private var isPausedState = false
 
-  override suspend fun playFile(filePath: String): AudioPlayResult {
+  @Volatile
+  private var isPreparedState = false
+
+  @Volatile
+  private var preparedDurationMs = 0
+
+  @Volatile
+  private var lastKnownPositionMs = 0
+
+  override suspend fun playFile(filePath: String): AudioPlayResult =
+    playFileFrom(filePath, startPositionMs = 0)
+
+  override suspend fun playFileFrom(filePath: String, startPositionMs: Int): AudioPlayResult {
     val file = File(filePath)
     if (!file.exists() || file.length() <= 0L) {
       return AudioPlayResult.Error("Audio file missing or empty: $filePath")
@@ -51,6 +69,9 @@ class AndroidMediaPlayerAdapter : SegmentAudioPlayer {
       val player = MediaPlayer()
       mediaPlayer = player
       isPausedState = false
+      isPreparedState = false
+      preparedDurationMs = 0
+      lastKnownPositionMs = startPositionMs.coerceAtLeast(0)
 
       fun finish(result: AudioPlayResult) {
         activeCallback = null
@@ -85,8 +106,17 @@ class AndroidMediaPlayerAdapter : SegmentAudioPlayer {
         player.setOnPreparedListener { prepared ->
           if (!continuation.isActive) {
             releasePlayerInstance(prepared)
-          } else if (!isPausedState) {
-            prepared.start()
+          } else {
+            isPreparedState = true
+            val total = runCatching { prepared.duration }.getOrDefault(0).coerceAtLeast(0)
+            preparedDurationMs = total
+            val targetStart = lastKnownPositionMs.coerceIn(0, total.coerceAtLeast(0))
+            if (targetStart > 0 && total > 0) {
+              runCatching { prepared.seekTo(targetStart) }
+            }
+            if (!isPausedState) {
+              prepared.start()
+            }
           }
         }
         player.prepareAsync()
@@ -100,7 +130,8 @@ class AndroidMediaPlayerAdapter : SegmentAudioPlayer {
     isPausedState = true
     runCatching {
       val player = mediaPlayer
-      if (player != null && player.isPlaying) {
+      if (player != null && isPreparedState && player.isPlaying) {
+        lastKnownPositionMs = runCatching { player.currentPosition }.getOrDefault(lastKnownPositionMs)
         player.pause()
       }
     }
@@ -110,7 +141,7 @@ class AndroidMediaPlayerAdapter : SegmentAudioPlayer {
     isPausedState = false
     runCatching {
       val player = mediaPlayer
-      if (player != null && !player.isPlaying) {
+      if (player != null && isPreparedState && !player.isPlaying) {
         player.start()
       }
     }
@@ -118,6 +149,9 @@ class AndroidMediaPlayerAdapter : SegmentAudioPlayer {
 
   override fun stop() {
     isPausedState = false
+    isPreparedState = false
+    preparedDurationMs = 0
+    lastKnownPositionMs = 0
     val cb = activeCallback
     activeCallback = null
     cb?.invoke(AudioPlayResult.Stopped)
@@ -128,9 +162,55 @@ class AndroidMediaPlayerAdapter : SegmentAudioPlayer {
     stop()
   }
 
+  override fun currentPositionMs(): Int {
+    val player = mediaPlayer
+    if (player != null && isPreparedState) {
+      val pos = runCatching { player.currentPosition }.getOrNull()
+      if (pos != null && pos >= 0) {
+        lastKnownPositionMs = pos
+        return pos
+      }
+    }
+    return lastKnownPositionMs
+  }
+
+  override fun durationMs(): Int {
+    val player = mediaPlayer
+    if (player != null && isPreparedState) {
+      val dur = runCatching { player.duration }.getOrNull()
+      if (dur != null && dur > 0) {
+        preparedDurationMs = dur
+        return dur
+      }
+    }
+    return preparedDurationMs
+  }
+
+  override fun isAudioPlaying(): Boolean {
+    val player = mediaPlayer ?: return false
+    return isPreparedState && runCatching { player.isPlaying }.getOrDefault(false)
+  }
+
+  override fun isAudioPaused(): Boolean = isPausedState && mediaPlayer != null
+
+  override fun seekTo(positionMs: Int) {
+    val safeTarget =
+      if (preparedDurationMs > 0) {
+        positionMs.coerceIn(0, preparedDurationMs)
+      } else {
+        positionMs.coerceAtLeast(0)
+      }
+    lastKnownPositionMs = safeTarget
+    val player = mediaPlayer
+    if (player != null && isPreparedState) {
+      runCatching { player.seekTo(safeTarget) }
+    }
+  }
+
   private fun releasePlayerInstance(player: MediaPlayer) {
     if (mediaPlayer === player) {
       mediaPlayer = null
+      isPreparedState = false
     }
     runCatching {
       if (player.isPlaying) {

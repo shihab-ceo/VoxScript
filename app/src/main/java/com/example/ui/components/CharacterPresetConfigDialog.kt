@@ -20,12 +20,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudQueue
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -74,15 +73,20 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Per-character configuration sheet/dialog for binding a dedicated HTTP TTS API or saved voice,
- * Voice/Model ID, Bangla/English priority, delivery tuning, and "Lock Saved Voice & API".
+ * Per-character configuration sheet/dialog for binding a dedicated HTTP TTS API or saved provider/voice,
+ * separate Voice ID + TTS Model ID (`eleven_v4`, custom model ID), Bangla (`bn`) language default,
+ * ElevenLabs voice tuning, live voice preview, and "Lock Saved Voice & API".
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CharacterPresetConfigDialog(
   preset: VoicePreset,
   availableVoices: List<VoiceProfile>,
+  configuredProviders: List<ApiProviderConfig> = emptyList(),
   onTestDedicatedApi: (ApiProviderConfig, (ProviderTestResult) -> Unit) -> Unit,
+  onPreviewPreset: (VoicePreset, (ProviderTestResult) -> Unit) -> Unit = { _, cb ->
+    cb(ProviderTestResult(false, "", 0L, "Preview unavailable"))
+  },
   onSavePreset: (VoicePreset) -> Unit,
   onResetBuiltIn: (() -> Unit)?,
   onDismiss: () -> Unit,
@@ -91,8 +95,9 @@ fun CharacterPresetConfigDialog(
   var name by remember(preset.id) { mutableStateOf(preset.name) }
   var subtitle by remember(preset.id) { mutableStateOf(preset.subtitle) }
   var lockVoiceAndApi by remember(preset.id) { mutableStateOf(preset.lockVoiceAndApi) }
+  var fallbackToDeviceOnError by remember(preset.id) { mutableStateOf(preset.fallbackToDeviceOnError) }
   var preferredLanguage by remember(preset.id) {
-    mutableStateOf(preset.preferredLanguageCode ?: TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD)
+    mutableStateOf(preset.preferredLanguageCode ?: TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT)
   }
   var pitch by remember(preset.id) { mutableFloatStateOf(preset.pitch) }
   var rate by remember(preset.id) { mutableFloatStateOf(preset.rate) }
@@ -100,11 +105,15 @@ fun CharacterPresetConfigDialog(
     mutableIntStateOf(preset.pauseMs ?: AudioEngineConstants.DEFAULT_SILENCE_PAUSE_MS)
   }
 
+  var stability by remember(preset.id) { mutableFloatStateOf(preset.stability) }
+  var similarityBoost by remember(preset.id) { mutableFloatStateOf(preset.similarityBoost) }
+  var style by remember(preset.id) { mutableFloatStateOf(preset.style) }
+  var useSpeakerBoost by remember(preset.id) { mutableStateOf(preset.useSpeakerBoost) }
+
   var useDedicatedApi by remember(preset.id) {
     mutableStateOf(existingDedicated != null && existingDedicated.baseUrl.isNotBlank())
   }
 
-  // Saved / Device Voice selection state
   val selectableVoices =
     remember(availableVoices, preset.id) {
       availableVoices
@@ -117,17 +126,39 @@ fun CharacterPresetConfigDialog(
           )
         )
     }
+  var selectedProviderId by remember(preset.id) {
+    mutableStateOf(preset.preferredProviderId.orEmpty())
+  }
   var selectedVoiceId by remember(preset.id) {
     mutableStateOf(
       preset.preferredVoiceProfileId?.takeIf { id -> selectableVoices.any { it.id == id } }
-        ?: selectableVoices.firstOrNull()?.id.orEmpty()
+        ?: selectableVoices.firstOrNull { it.providerId == preset.preferredProviderId }?.id
+        ?: "",
     )
   }
-  var modelOrVoiceId by remember(preset.id) {
+  var remoteVoiceIdText by remember(preset.id) {
+    mutableStateOf(preset.preferredRemoteVoiceId.orEmpty())
+  }
+  val hasGlobalElevenLabsProvider =
+    configuredProviders.any {
+      it.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE ||
+        TtsEngineConstants.isElevenLabsUrl(it.baseUrl)
+    }
+  val defaultCharElevenVoice =
+    remember(preset.id) { TtsEngineConstants.defaultElevenLabsVoiceForPreset(preset.id) }
+  var ttsModelIdText by remember(preset.id) {
     mutableStateOf(
-      preset.preferredModelName
+      preset.preferredModelName?.takeUnless {
+        (existingDedicated?.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE ||
+          hasGlobalElevenLabsProvider) &&
+          TtsEngineConstants.isOpenAiPlaceholderModel(it)
+      }
         ?: existingDedicated?.defaultModel
-        ?: "",
+        ?: if (hasGlobalElevenLabsProvider || existingDedicated?.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE) {
+          TtsEngineConstants.ELEVENLABS_DEFAULT_MODEL
+        } else {
+          ""
+        },
     )
   }
 
@@ -154,26 +185,132 @@ fun CharacterPresetConfigDialog(
   }
   var showApiKey by remember { mutableStateOf(false) }
   var isTestingApi by remember { mutableStateOf(false) }
+  var isPreviewingPreset by remember { mutableStateOf(false) }
   var testResult by remember { mutableStateOf<ProviderTestResult?>(null) }
+  var previewResult by remember { mutableStateOf<ProviderTestResult?>(null) }
   var validationError by remember { mutableStateOf<String?>(null) }
+
+  val selectedSavedProvider =
+    configuredProviders.firstOrNull { it.id == selectedProviderId }
+  val isElevenLabsContext =
+    (useDedicatedApi && templateType == RequestTemplateType.ELEVENLABS_COMPATIBLE) ||
+      (!useDedicatedApi && selectedSavedProvider?.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE) ||
+      ttsModelIdText.startsWith("eleven_", ignoreCase = true)
 
   fun buildDedicatedConfigOrNull(): ApiProviderConfig? {
     val cleanBase = baseUrl.trim()
     if (cleanBase.isEmpty()) return null
+    val isEleven =
+      templateType == RequestTemplateType.ELEVENLABS_COMPATIBLE ||
+        TtsEngineConstants.isElevenLabsUrl(cleanBase)
+    val normalizedBase =
+      TtsEngineConstants.normalizeBaseUrlForTemplate(cleanBase, isElevenLabs = isEleven)
+    val normalizedEndpoint =
+      if (isEleven) {
+        TtsEngineConstants.normalizeElevenLabsEndpointPath(endpointPath)
+      } else {
+        endpointPath.trim().ifEmpty { "/v1/audio/speech" }
+      }
     val resolvedName = apiName.trim().ifEmpty { "${name.trim().ifEmpty { preset.name }} API" }
+    val rawHeader = authHeaderName.trim()
+    val effectiveHeader =
+      if (isEleven && (rawHeader.isEmpty() || rawHeader.equals("Authorization", ignoreCase = true))) {
+        "xi-api-key"
+      } else {
+        rawHeader
+      }
+    val effectivePrefix =
+      if (isEleven && (rawHeader.isEmpty() || rawHeader.equals("Authorization", ignoreCase = true))) {
+        ""
+      } else {
+        authPrefix.trim()
+      }
+    val rawModel = ttsModelIdText.trim()
+    val effectiveModel =
+      if (isEleven && (rawModel.isEmpty() || TtsEngineConstants.isOpenAiPlaceholderModel(rawModel))) {
+        TtsEngineConstants.ELEVENLABS_DEFAULT_MODEL
+      } else {
+        rawModel
+      }
     return ApiProviderConfig(
       id = existingDedicated?.id ?: "preset_cfg_${preset.id}",
       name = resolvedName,
-      baseUrl = cleanBase,
+      baseUrl = normalizedBase,
       apiKey = apiKey.trim(),
-      authHeaderName = authHeaderName.trim(),
-      authPrefix = authPrefix.trim(),
-      defaultModel = modelOrVoiceId.trim(),
-      endpointPath = endpointPath.trim().ifEmpty { "/v1/audio/speech" },
-      requestTemplateType = templateType,
+      authHeaderName = effectiveHeader,
+      authPrefix = effectivePrefix,
+      defaultModel = effectiveModel,
+      endpointPath = normalizedEndpoint,
+      requestTemplateType = if (isEleven) RequestTemplateType.ELEVENLABS_COMPATIBLE else templateType,
       enabled = true,
       priority = 1,
       timeoutMs = timeoutText.toLongOrNull() ?: ApiProviderConfig.DEFAULT_TIMEOUT_MS,
+      defaultLanguageCode = preferredLanguage.trim(),
+      stability = stability,
+      similarityBoost = similarityBoost,
+      style = style,
+      useSpeakerBoost = useSpeakerBoost,
+    )
+  }
+
+  fun buildDraftPreset(dedicatedCfg: ApiProviderConfig?): VoicePreset {
+    val chosenVoice =
+      if (dedicatedCfg == null) {
+        selectableVoices.firstOrNull { it.id == selectedVoiceId }
+      } else {
+        null
+      }
+    val resolvedProviderId =
+      when {
+        dedicatedCfg != null -> dedicatedCfg.id
+        selectedProviderId.isNotBlank() -> selectedProviderId
+        chosenVoice != null -> chosenVoice.providerId
+        else -> null
+      }
+    val cleanRemoteVoice =
+      remoteVoiceIdText.trim().takeIf { it.isNotEmpty() } ?: chosenVoice?.remoteVoiceId
+    val cleanModel =
+      ttsModelIdText.trim().takeIf { it.isNotEmpty() }
+        ?: dedicatedCfg?.defaultModel?.takeIf { it.isNotBlank() }
+        ?: chosenVoice?.modelId
+    val computedSubtitle =
+      subtitle.trim().ifEmpty {
+        when {
+          dedicatedCfg != null -> "${dedicatedCfg.name} • Locked"
+          selectedSavedProvider != null -> "${selectedSavedProvider.name} • ${cleanModel ?: preferredLanguage}"
+          chosenVoice != null -> chosenVoice.name.substringBefore(" •")
+          else -> String.format(Locale.US, "P %.2fx • S %.2fx", pitch, rate)
+        }
+      }
+    val matchingVoiceProfileId =
+      if (dedicatedCfg == null && chosenVoice != null) {
+        val enteredRemote = remoteVoiceIdText.trim()
+        if (enteredRemote.isEmpty() || enteredRemote.equals(chosenVoice.remoteVoiceId.orEmpty(), ignoreCase = true)) {
+          chosenVoice.id
+        } else {
+          null
+        }
+      } else {
+        null
+      }
+    return preset.copy(
+      name = name.trim().ifEmpty { preset.name },
+      subtitle = computedSubtitle,
+      pitch = pitch,
+      rate = rate,
+      pauseMs = pauseMs,
+      preferredVoiceProfileId = matchingVoiceProfileId,
+      preferredProviderId = resolvedProviderId,
+      preferredRemoteVoiceId = cleanRemoteVoice,
+      preferredModelName = cleanModel,
+      preferredLanguageCode = preferredLanguage.trim().takeIf { it.isNotEmpty() },
+      dedicatedApiConfig = dedicatedCfg,
+      lockVoiceAndApi = lockVoiceAndApi,
+      stability = stability,
+      similarityBoost = similarityBoost,
+      style = style,
+      useSpeakerBoost = useSpeakerBoost,
+      fallbackToDeviceOnError = fallbackToDeviceOnError,
     )
   }
 
@@ -266,7 +403,7 @@ fun CharacterPresetConfigDialog(
           }
         }
 
-        // Default Language Priority (Bangla bn-BD prioritized first)
+        // Default Language Priority (`bn` Bangla default for ElevenLabs + bn-BD for device OS)
         Text(
           text = stringResource(R.string.char_config_lang_label),
           style = MaterialTheme.typography.labelMedium,
@@ -278,13 +415,19 @@ fun CharacterPresetConfigDialog(
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           FilterChip(
-            selected = preferredLanguage.equals(TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD, ignoreCase = true),
-            onClick = { preferredLanguage = TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD },
-            label = { Text(stringResource(R.string.char_config_lang_bn)) },
+            selected = preferredLanguage.equals(TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT, ignoreCase = true),
+            onClick = { preferredLanguage = TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT },
+            label = { Text(stringResource(R.string.lang_bn_short)) },
             modifier = Modifier.minimumInteractiveComponentSize().testTag("char_config_lang_bn"),
           )
           FilterChip(
-            selected = preferredLanguage.equals(TtsEngineConstants.DEFAULT_LANGUAGE_EN, ignoreCase = true),
+            selected = preferredLanguage.equals(TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD, ignoreCase = true),
+            onClick = { preferredLanguage = TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD },
+            label = { Text(stringResource(R.string.lang_bn_bd)) },
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("char_config_lang_bn_bd"),
+          )
+          FilterChip(
+            selected = preferredLanguage.startsWith("en", ignoreCase = true),
             onClick = { preferredLanguage = TtsEngineConstants.DEFAULT_LANGUAGE_EN },
             label = { Text(stringResource(R.string.char_config_lang_en)) },
             modifier = Modifier.minimumInteractiveComponentSize().testTag("char_config_lang_en"),
@@ -373,20 +516,59 @@ fun CharacterPresetConfigDialog(
         }
 
         if (!useDedicatedApi) {
+          if (configuredProviders.isNotEmpty()) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              configuredProviders.forEach { cfg ->
+                val isSelectedProv = selectedProviderId == cfg.id
+                FilterChip(
+                  selected = isSelectedProv,
+                  onClick = {
+                    selectedProviderId = cfg.id
+                    if (selectableVoices.none { it.id == selectedVoiceId && it.providerId == cfg.id }) {
+                      selectedVoiceId = selectableVoices.firstOrNull { it.providerId == cfg.id }?.id.orEmpty()
+                    }
+                    if (ttsModelIdText.isBlank() && cfg.defaultModel.isNotBlank()) {
+                      ttsModelIdText = cfg.defaultModel
+                    }
+                    if (cfg.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE) {
+                      if (ttsModelIdText.isBlank()) ttsModelIdText = TtsEngineConstants.ELEVENLABS_DEFAULT_MODEL
+                      if (preferredLanguage.isBlank()) preferredLanguage = TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT
+                      fallbackToDeviceOnError = false
+                    }
+                  },
+                  label = { Text(cfg.name, maxLines = 1) },
+                  modifier = Modifier.minimumInteractiveComponentSize().testTag("char_provider_chip_${cfg.id}"),
+                )
+              }
+            }
+          }
+
           OutlinedTextField(
-            value = modelOrVoiceId,
-            onValueChange = { modelOrVoiceId = it },
-            label = { Text("${stringResource(R.string.char_config_model_id_label)} (Optional)") },
-            placeholder = { Text("e.g. bn-BD-NabanitaNeural or onyx") },
+            value = remoteVoiceIdText,
+            onValueChange = { remoteVoiceIdText = it },
+            label = { Text(stringResource(R.string.char_config_voice_id_label)) },
+            placeholder = { Text("e.g. ${defaultCharElevenVoice.voiceId} (${defaultCharElevenVoice.displayName})") },
             singleLine = true,
             shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().testTag("char_config_model_id_input"),
+            modifier = Modifier.fillMaxWidth().testTag("char_config_voice_id_input"),
+          )
+
+          ModelSelectorBlock(
+            modelId = ttsModelIdText,
+            onModelIdChange = { ttsModelIdText = it },
+            showElevenLabsChips = isElevenLabsContext || configuredProviders.any { it.requestTemplateType == RequestTemplateType.ELEVENLABS_COMPATIBLE },
+            textFieldTestTag = "char_config_model_id_input",
           )
 
           Column(
             modifier = Modifier
               .fillMaxWidth()
-              .heightIn(max = 180.dp)
+              .heightIn(max = 170.dp)
               .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(6.dp),
           ) {
@@ -397,11 +579,18 @@ fun CharacterPresetConfigDialog(
                   .fillMaxWidth()
                   .clickable {
                     selectedVoiceId = voice.id
+                    selectedProviderId = voice.providerId
                     if (!voice.remoteVoiceId.isNullOrBlank()) {
-                      modelOrVoiceId = voice.remoteVoiceId
+                      remoteVoiceIdText = voice.remoteVoiceId
+                    }
+                    if (!voice.modelId.isNullOrBlank()) {
+                      ttsModelIdText = voice.modelId
                     }
                     if (voice.languageCode.isNotBlank()) {
                       preferredLanguage = voice.languageCode
+                    }
+                    if (!voice.isBuiltIn) {
+                      fallbackToDeviceOnError = false
                     }
                   }
                   .minimumInteractiveComponentSize(),
@@ -415,11 +604,7 @@ fun CharacterPresetConfigDialog(
                 border =
                   BorderStroke(
                     1.dp,
-                    if (selected) {
-                      MaterialTheme.colorScheme.primary
-                    } else {
-                      MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    },
+                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
                   ),
               ) {
                 Row(
@@ -461,23 +646,32 @@ fun CharacterPresetConfigDialog(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
             FilterChip(
+              selected = templateType == RequestTemplateType.ELEVENLABS_COMPATIBLE,
+              onClick = {
+                templateType = RequestTemplateType.ELEVENLABS_COMPATIBLE
+                baseUrl =
+                  if (baseUrl.isBlank()) {
+                    TtsEngineConstants.ELEVENLABS_BASE_URL
+                  } else {
+                    TtsEngineConstants.normalizeBaseUrlForTemplate(baseUrl, isElevenLabs = true)
+                  }
+                endpointPath = TtsEngineConstants.normalizeElevenLabsEndpointPath(endpointPath)
+                authHeaderName = "xi-api-key"
+                authPrefix = ""
+                if (ttsModelIdText.isBlank()) ttsModelIdText = TtsEngineConstants.ELEVENLABS_DEFAULT_MODEL
+                if (preferredLanguage.isBlank()) preferredLanguage = TtsEngineConstants.DEFAULT_LANGUAGE_BN_SHORT
+                fallbackToDeviceOnError = false
+              },
+              label = { Text("ElevenLabs") },
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("char_dedicated_elevenlabs_chip"),
+            )
+            FilterChip(
               selected = templateType == RequestTemplateType.OPENAI_COMPATIBLE,
               onClick = {
                 templateType = RequestTemplateType.OPENAI_COMPATIBLE
                 if (endpointPath.isBlank()) endpointPath = "/v1/audio/speech"
               },
               label = { Text("OpenAI TTS") },
-              modifier = Modifier.minimumInteractiveComponentSize(),
-            )
-            FilterChip(
-              selected = templateType == RequestTemplateType.ELEVENLABS_COMPATIBLE,
-              onClick = {
-                templateType = RequestTemplateType.ELEVENLABS_COMPATIBLE
-                endpointPath = "/v1/text-to-speech/{voice_id}"
-                authHeaderName = "xi-api-key"
-                authPrefix = ""
-              },
-              label = { Text("ElevenLabs") },
               modifier = Modifier.minimumInteractiveComponentSize(),
             )
             FilterChip(
@@ -504,7 +698,7 @@ fun CharacterPresetConfigDialog(
             value = apiName,
             onValueChange = { apiName = it },
             label = { Text("API Profile Label") },
-            placeholder = { Text("e.g. Bangla Male Neural") },
+            placeholder = { Text("e.g. ElevenLabs Bangla Male") },
             singleLine = true,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth().testTag("char_config_api_name_input"),
@@ -512,13 +706,26 @@ fun CharacterPresetConfigDialog(
 
           OutlinedTextField(
             value = baseUrl,
-            onValueChange = {
-              baseUrl = it
+            onValueChange = { nextUrl ->
+              baseUrl = nextUrl
               validationError = null
               testResult = null
+              if (TtsEngineConstants.isElevenLabsUrl(nextUrl) &&
+                templateType != RequestTemplateType.ELEVENLABS_COMPATIBLE
+              ) {
+                templateType = RequestTemplateType.ELEVENLABS_COMPATIBLE
+                endpointPath = TtsEngineConstants.normalizeElevenLabsEndpointPath(endpointPath)
+                if (authHeaderName.isBlank() || authHeaderName.equals("Authorization", ignoreCase = true)) {
+                  authHeaderName = "xi-api-key"
+                  authPrefix = ""
+                }
+                if (ttsModelIdText.isBlank() || TtsEngineConstants.isOpenAiPlaceholderModel(ttsModelIdText)) {
+                  ttsModelIdText = TtsEngineConstants.ELEVENLABS_DEFAULT_MODEL
+                }
+              }
             },
             label = { Text("Base URL") },
-            placeholder = { Text("https://tts.example.com") },
+            placeholder = { Text(TtsEngineConstants.ELEVENLABS_BASE_URL) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             shape = RoundedCornerShape(12.dp),
@@ -529,20 +736,27 @@ fun CharacterPresetConfigDialog(
             value = endpointPath,
             onValueChange = { endpointPath = it },
             label = { Text("Endpoint Path") },
-            placeholder = { Text("/v1/audio/speech") },
+            placeholder = { Text(TtsEngineConstants.ELEVENLABS_DEFAULT_ENDPOINT) },
             singleLine = true,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth().testTag("char_config_api_endpoint_input"),
           )
 
           OutlinedTextField(
-            value = modelOrVoiceId,
-            onValueChange = { modelOrVoiceId = it },
-            label = { Text(stringResource(R.string.char_config_model_id_label)) },
-            placeholder = { Text("e.g. bn-BD-PradeepNeural or onyx") },
+            value = remoteVoiceIdText,
+            onValueChange = { remoteVoiceIdText = it },
+            label = { Text(stringResource(R.string.char_config_voice_id_label)) },
+            placeholder = { Text("e.g. ${defaultCharElevenVoice.voiceId}") },
             singleLine = true,
             shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().testTag("char_config_api_model_input"),
+            modifier = Modifier.fillMaxWidth().testTag("char_config_api_voice_id_input"),
+          )
+
+          ModelSelectorBlock(
+            modelId = ttsModelIdText,
+            onModelIdChange = { ttsModelIdText = it },
+            showElevenLabsChips = templateType == RequestTemplateType.ELEVENLABS_COMPATIBLE,
+            textFieldTestTag = "char_config_api_model_input",
           )
 
           Row(
@@ -624,35 +838,95 @@ fun CharacterPresetConfigDialog(
           }
 
           testResult?.let { res ->
-            Surface(
-              modifier = Modifier.fillMaxWidth(),
-              shape = RoundedCornerShape(10.dp),
-              color =
-                if (res.success) {
-                  MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                } else {
-                  MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
-                },
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                Icon(
-                  imageVector = if (res.success) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-                  contentDescription = null,
-                  tint = if (res.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                  modifier = Modifier.size(17.dp),
-                )
-                Text(
-                  text = res.message,
-                  style = MaterialTheme.typography.bodySmall,
-                  color = if (res.success) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.error,
-                )
+            PresetTestResultCard(result = res)
+          }
+        }
+
+        if (isElevenLabsContext) {
+          ElevenLabsTuningCard(
+            stability = stability,
+            onStabilityChange = { stability = it },
+            similarityBoost = similarityBoost,
+            onSimilarityBoostChange = { similarityBoost = it },
+            style = style,
+            onStyleChange = { style = it },
+            useSpeakerBoost = useSpeakerBoost,
+            onUseSpeakerBoostChange = { useSpeakerBoost = it },
+          )
+        }
+
+        // Strict API Error Reporting vs Device Fallback toggle
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text(
+                text = stringResource(R.string.char_config_fallback_title),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+              )
+              Text(
+                text = stringResource(R.string.char_config_fallback_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = fallbackToDeviceOnError,
+              onCheckedChange = { fallbackToDeviceOnError = it },
+              modifier = Modifier.testTag("char_config_fallback_switch"),
+            )
+          }
+        }
+
+        // Direct Test / Preview Voice button
+        OutlinedButton(
+          onClick = {
+            if (useDedicatedApi) {
+              val cleanBase = baseUrl.trim()
+              if (!cleanBase.startsWith("http://") && !cleanBase.startsWith("https://")) {
+                validationError = "Base URL must start with http:// or https://"
+                return@OutlinedButton
               }
             }
+            validationError = null
+            previewResult = null
+            isPreviewingPreset = true
+            val draft = buildDraftPreset(if (useDedicatedApi) buildDedicatedConfigOrNull() else null)
+            onPreviewPreset(draft) { res ->
+              previewResult = res
+              isPreviewingPreset = false
+            }
+          },
+          enabled = !isPreviewingPreset,
+          modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag("char_config_preview_button"),
+        ) {
+          if (isPreviewingPreset) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(stringResource(R.string.char_config_previewing_voice))
+          } else {
+            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(stringResource(R.string.char_config_preview_voice))
           }
+        }
+
+        previewResult?.let { res ->
+          PresetTestResultCard(
+            result = res,
+            modifier = Modifier.testTag("char_config_preview_result"),
+          )
         }
 
         if (validationError != null) {
@@ -692,35 +966,7 @@ fun CharacterPresetConfigDialog(
               } else {
                 null
               }
-            val chosenVoice =
-              if (!useDedicatedApi) {
-                selectableVoices.firstOrNull { it.id == selectedVoiceId }
-              } else {
-                null
-              }
-            val computedSubtitle =
-              subtitle.trim().ifEmpty {
-                when {
-                  dedicatedCfg != null -> "${dedicatedCfg.name} • Locked"
-                  chosenVoice != null -> chosenVoice.name.substringBefore(" •")
-                  else -> String.format(Locale.US, "P %.2fx • S %.2fx", pitch, rate)
-                }
-              }
-            onSavePreset(
-              preset.copy(
-                name = cleanName,
-                subtitle = computedSubtitle,
-                pitch = pitch,
-                rate = rate,
-                pauseMs = pauseMs,
-                preferredVoiceProfileId = if (dedicatedCfg == null) chosenVoice?.id else null,
-                preferredProviderId = if (dedicatedCfg == null) chosenVoice?.providerId else dedicatedCfg.id,
-                preferredModelName = modelOrVoiceId.trim().takeIf { it.isNotEmpty() } ?: chosenVoice?.remoteVoiceId,
-                preferredLanguageCode = preferredLanguage.trim().takeIf { it.isNotEmpty() },
-                dedicatedApiConfig = dedicatedCfg,
-                lockVoiceAndApi = lockVoiceAndApi,
-              )
-            )
+            onSavePreset(buildDraftPreset(dedicatedCfg))
           },
           modifier = Modifier.minimumInteractiveComponentSize().testTag("char_config_save_button"),
         ) {

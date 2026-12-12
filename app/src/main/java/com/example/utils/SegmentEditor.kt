@@ -33,7 +33,10 @@ object SegmentEditor {
     val normalizedText = ScriptParser.normalizeText(segment.text)
     val effectivePitch = segment.pitchOverride ?: voiceProfile?.pitch ?: VoiceProfile.DEFAULT_PITCH
     val effectiveRate = segment.rateOverride ?: voiceProfile?.rate ?: VoiceProfile.DEFAULT_RATE
-    val providerPart = voiceProfile?.let { "${it.providerId}|${it.languageCode}|${it.remoteVoiceId.orEmpty()}" }.orEmpty()
+    val providerPart =
+      voiceProfile?.let {
+        "${it.providerId}|${it.languageCode}|${it.remoteVoiceId.orEmpty()}|${it.modelId.orEmpty()}|${it.stability}|${it.similarityBoost}|${it.style}|${it.useSpeakerBoost}"
+      }.orEmpty()
     val presetPart = segment.appliedPresetId.orEmpty()
     return "$normalizedText|${segment.voiceProfileId}|$providerPart|$presetPart|$effectivePitch|$effectiveRate"
   }
