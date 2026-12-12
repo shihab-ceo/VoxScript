@@ -70,4 +70,17 @@
     <string name="action_exporting">Exporting…</string>
     <string name="action_share">Share</string>
     <string name="knob_reset_hint">Drag dials to adjust • Double-tap to reset</string>
+    <string name="segment_active_target">Active</string>
+    <string name="preset_badge_format">Preset: %1$s</string>
+    <string name="preset_custom_badge_format">Preset: Custom - %1$s</string>
+
+    <string name="voice_setup_guide_title">Neural &amp; Custom Voice Setup</string>
+    <string name="voice_setup_guide_body">Tap any device voice or custom API voice below to preview it, map it to a Character Preset (Male, Female, Child, Narrator, Elder), or apply it directly to your active segment.</string>
+    <string name="voice_chip_tap_hint">Tap a voice to preview, map to a preset, or apply to active segment</string>
+    <string name="action_test_voice">Preview Voice</string>
+    <string name="action_testing_voice">Playing preview…</string>
+    <string name="action_assign_to_preset">Map to Character Preset</string>
+    <string name="action_use_on_active_segment">Use on Active Segment</string>
+    <string name="voice_dialog_provider_builtin">Built-in Device TTS</string>
+    <string name="voice_dialog_provider_custom">Custom HTTP / Neural API</string>
 </resources>

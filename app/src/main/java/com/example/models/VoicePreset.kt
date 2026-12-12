@@ -15,7 +15,11 @@ data class VoicePreset(
   val subtitle: String = "",
   val pitch: Float = VoiceProfile.DEFAULT_PITCH,
   val rate: Float = VoiceProfile.DEFAULT_RATE,
+  val pauseMs: Int? = null,
   val preferredVoiceProfileId: String? = null,
+  val preferredModelName: String? = null,
+  val preferredProviderId: String? = null,
+  val preferredLanguageCode: String? = null,
   val voiceMatchKeywords: List<String> = emptyList(),
   val isBuiltIn: Boolean = false,
 )

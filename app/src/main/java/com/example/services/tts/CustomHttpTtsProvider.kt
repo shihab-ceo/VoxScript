@@ -221,7 +221,43 @@ class CustomHttpTtsProvider(
           }
         }.getOrDefault(emptyList())
 
-      fetched.ifEmpty { listOf(defaultProfile) }
+      val fallbackVoices =
+        if (config.requestTemplateType == RequestTemplateType.OPENAI_COMPATIBLE) {
+          val openAiVoices =
+            listOf(
+              "alloy" to "Alloy • Narrator",
+              "onyx" to "Onyx • Male",
+              "echo" to "Echo • Male",
+              "nova" to "Nova • Female",
+              "shimmer" to "Shimmer • Bright",
+              "fable" to "Fable • Elder",
+            )
+          buildList {
+            val customModel = config.defaultModel.trim()
+            if (customModel.isNotEmpty() &&
+              !customModel.startsWith("tts-") &&
+              openAiVoices.none { it.first.equals(customModel, ignoreCase = true) }
+            ) {
+              add(defaultProfile)
+            }
+            for ((voiceId, label) in openAiVoices) {
+              add(
+                VoiceProfile(
+                  id = "${config.id}_$voiceId",
+                  name = "${config.name}: $label",
+                  languageCode = TtsEngineConstants.DEFAULT_LANGUAGE_EN,
+                  providerId = config.id,
+                  remoteVoiceId = voiceId,
+                  isBuiltIn = false,
+                )
+              )
+            }
+          }
+        } else {
+          listOf(defaultProfile)
+        }
+
+      fetched.ifEmpty { fallbackVoices }
     }
 
   override suspend fun testConnection(): ProviderTestResult =
@@ -467,10 +503,20 @@ class CustomHttpTtsProvider(
       val lang =
         (item["language"] as? String)?.takeIf { it.isNotBlank() }
           ?: TtsEngineConstants.DEFAULT_LANGUAGE_EN
+      val labelsMap = item["labels"] as? Map<*, *>
+      val genderHint =
+        (item["gender"] as? String)?.takeIf { it.isNotBlank() }
+          ?: (labelsMap?.get("gender") as? String)?.takeIf { it.isNotBlank() }
+      val displayName =
+        if (genderHint != null && !name.contains(genderHint, ignoreCase = true)) {
+          "${config.name}: $name • $genderHint"
+        } else {
+          "${config.name}: $name"
+        }
       list.add(
         VoiceProfile(
           id = "${config.id}_$remoteId",
-          name = "${config.name}: $name",
+          name = displayName,
           languageCode = lang,
           providerId = config.id,
           remoteVoiceId = remoteId,

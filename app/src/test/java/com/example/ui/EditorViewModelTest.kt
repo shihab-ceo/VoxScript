@@ -79,6 +79,7 @@ class EditorViewModelTest {
   private class FakeWavProvider : TtsProvider {
     override val providerId: String = TtsEngineConstants.BUILT_IN_PROVIDER_ID
     override val displayName: String = "Fake WAV Device"
+    val recordedCalls = mutableListOf<Triple<String, Float, Float>>()
 
     override suspend fun synthesizeToAudioOrSpeak(
       text: String,
@@ -87,6 +88,7 @@ class EditorViewModelTest {
       rate: Float,
       outputFile: File?,
     ): TtsSynthesisResult {
+      recordedCalls.add(Triple(voiceProfile.id, pitch, rate))
       val file = outputFile ?: File.createTempFile("vm_test_", ".wav")
       file.parentFile?.mkdirs()
       file.writeBytes(WavAudioTools.encodePcmToWavBytes(ShortArray(800) { 1200 }, 16_000, 1))
@@ -126,7 +128,8 @@ class EditorViewModelTest {
     runTest(testDispatcher) {
       val tmpDir = Files.createTempDirectory("editor_vm_test").toFile().apply { deleteOnExit() }
       val cacheManager = CacheManager(File(tmpDir, "cache"))
-      val router = TtsRouter(builtInProvider = FakeWavProvider())
+      val fakeProvider = FakeWavProvider()
+      val router = TtsRouter(builtInProvider = fakeProvider)
       val controller =
         SequentialPlaybackController(
           ttsRouter = router,
@@ -156,7 +159,7 @@ class EditorViewModelTest {
       // Default script parsed into 3 segments
       assertEquals(3, vm.segments.value.size)
 
-      // Apply Child preset to second segment
+      // Apply Child preset to second segment -> updates pitch, rate, pause, status, and preset metadata
       val secondSeg = vm.segments.value[1]
       vm.selectSegment(secondSeg.id)
       val childPreset = ModelDefaults.builtInCharacterPresets.first { it.name == "Child" }
@@ -165,18 +168,49 @@ class EditorViewModelTest {
       val updatedSecond = vm.segments.value[1]
       assertEquals(childPreset.pitch, updatedSecond.pitchOverride!!, 0.001f)
       assertEquals(childPreset.rate, updatedSecond.rateOverride!!, 0.001f)
+      assertEquals(childPreset.pauseMs!!, updatedSecond.pauseAfterMs)
+      assertEquals("Child", updatedSecond.appliedPresetName)
+      assertEquals(com.example.models.SegmentStatus.READY, updatedSecond.status)
+      assertEquals(false, updatedSecond.appliedPresetIsCustom)
 
-      // Save custom preset from fine-tuned segment
+      // Toggle Play from active selected segment uses Child preset pitch & rate immediately
+      fakeProvider.recordedCalls.clear()
+      vm.togglePlayPause()
+      advanceUntilIdle()
+      withContext(Dispatchers.IO) { kotlinx.coroutines.delay(60L) }
+      advanceUntilIdle()
+      assertTrue(
+        fakeProvider.recordedCalls.any { (_, pitch, rate) ->
+          kotlin.math.abs(pitch - childPreset.pitch) < 0.01f &&
+            kotlin.math.abs(rate - childPreset.rate) < 0.01f
+        }
+      )
+
+      // Save custom preset from fine-tuned segment (capturing pitch, rate, and pause)
+      vm.selectSegment(secondSeg.id)
       vm.updateSegmentPitch(secondSeg.id, 1.45f)
+      vm.updateSegmentPause(secondSeg.id, 600)
       vm.saveCustomPreset("Cartoon Kid")
       advanceUntilIdle()
-      assertTrue(vm.allPresets.value.any { it.name == "Cartoon Kid" && !it.isBuiltIn })
+      val savedCustom = vm.allPresets.value.first { it.name == "Cartoon Kid" && !it.isBuiltIn }
+      assertEquals(600, savedCustom.pauseMs)
+      assertEquals(true, vm.segments.value[1].appliedPresetIsCustom)
+      assertEquals("Cartoon Kid", vm.segments.value[1].appliedPresetName)
+
+      // Apply saved custom preset to segment 0
+      val firstSeg = vm.segments.value[0]
+      vm.selectSegment(firstSeg.id)
+      vm.applyPresetToSelectedSegment(savedCustom)
+      assertEquals(1.45f, vm.segments.value[0].pitchOverride!!, 0.001f)
+      assertEquals(600, vm.segments.value[0].pauseAfterMs)
+      assertEquals(true, vm.segments.value[0].appliedPresetIsCustom)
 
       // Delete custom preset
-      val customId = vm.allPresets.value.first { it.name == "Cartoon Kid" }.id
+      val customId = savedCustom.id
       vm.deleteCustomPreset(customId)
       advanceUntilIdle()
       assertTrue(vm.allPresets.value.none { it.id == customId })
+      assertEquals(null, vm.segments.value[0].appliedPresetName)
 
       // Change parse mode + wait past debounce for auto-save
       vm.onScriptTextChanged("First line\nSecond line")
@@ -228,4 +262,148 @@ class EditorViewModelTest {
       assertTrue(events.any { it is ExportUiEvent.Success })
       job.cancel()
     }
+
+  @Test
+  fun `male preset picks matching male voice with gentle natural pitch and assignVoiceToActiveSegment works`() =
+    runTest(testDispatcher) {
+      val tmpDir = Files.createTempDirectory("editor_voice_map").toFile().apply { deleteOnExit() }
+      val cacheManager = CacheManager(File(tmpDir, "cache"))
+      val multiVoiceProvider =
+        object : TtsProvider {
+          override val providerId: String = TtsEngineConstants.BUILT_IN_PROVIDER_ID
+          override val displayName: String = "MultiVoice Device"
+          private val list =
+            listOf(
+              VoiceProfile("dev_en_std", "English Standard (en-US)", "en-US", providerId, isBuiltIn = true),
+              VoiceProfile("dev_en_male_hq", "English Male • HQ (en-US)", "en-US", providerId, remoteVoiceId = "en-us-male-hq", isBuiltIn = true),
+              VoiceProfile("dev_en_female_hq", "English Female • HQ (en-US)", "en-US", providerId, remoteVoiceId = "en-us-female-hq", isBuiltIn = true),
+            )
+
+          override suspend fun synthesizeToAudioOrSpeak(
+            text: String,
+            voiceProfile: VoiceProfile,
+            pitch: Float,
+            rate: Float,
+            outputFile: File?,
+          ): TtsSynthesisResult = TtsSynthesisResult.SpokenDirectly(providerId)
+
+          override suspend fun getAvailableVoices(): List<VoiceProfile> = list
+          override suspend fun testConnection(): ProviderTestResult = ProviderTestResult(true, providerId, 1L, "OK")
+          override fun stop() = Unit
+          override fun dispose() = Unit
+        }
+
+      val router = TtsRouter(builtInProvider = multiVoiceProvider)
+      val controller =
+        SequentialPlaybackController(
+          ttsRouter = router,
+          cacheManager = cacheManager,
+          audioPlayer = IdleAudioPlayer(),
+          scope = kotlinx.coroutines.CoroutineScope(testDispatcher),
+          enableSingleLookaheadPrefetch = false,
+        )
+      val vm = EditorViewModel(playbackController = controller, ttsRouter = router)
+      advanceUntilIdle()
+      withContext(Dispatchers.IO) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+      vm.refreshVoicesAndProviders(emptyList())
+      advanceUntilIdle()
+      withContext(Dispatchers.IO) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+
+      val seg0 = vm.segments.value.first()
+      vm.selectSegment(seg0.id)
+      val malePreset = ModelDefaults.builtInCharacterPresets.first { it.name == "Male" }
+      vm.applyPresetToSelectedSegment(malePreset)
+
+      val updated = vm.segments.value.first()
+      assertEquals("dev_en_male_hq", updated.voiceProfileId)
+      // Pitch stays gentle (~0.955f) because real Male HQ voice matched
+      assertTrue(updated.pitchOverride!! in 0.94f..0.99f)
+
+      vm.assignVoiceToActiveSegment("dev_en_female_hq")
+      assertEquals("dev_en_female_hq", vm.segments.value.first().voiceProfileId)
+    }
+
+  @Test
+  fun `speaker tag auto-maps presets on parse and falls back cleanly when custom voice disappears`() =
+    runTest(testDispatcher) {
+      val tmpDir = Files.createTempDirectory("editor_fallback_test").toFile().apply { deleteOnExit() }
+      val cacheManager = CacheManager(File(tmpDir, "cache"))
+      val customOnyx =
+        VoiceProfile("custom_onyx", "Custom Onyx • Male", "en-US", "custom_api", remoteVoiceId = "onyx", isBuiltIn = false)
+      var dynamicVoices =
+        listOf(
+          ModelDefaults.defaultEnglishVoice,
+          ModelDefaults.defaultBengaliVoice,
+          customOnyx,
+        )
+
+      val dynamicProvider =
+        object : TtsProvider {
+          override val providerId: String = TtsEngineConstants.BUILT_IN_PROVIDER_ID
+          override val displayName: String = "Dynamic"
+
+          override suspend fun synthesizeToAudioOrSpeak(
+            text: String,
+            voiceProfile: VoiceProfile,
+            pitch: Float,
+            rate: Float,
+            outputFile: File?,
+          ): TtsSynthesisResult = TtsSynthesisResult.SpokenDirectly(providerId)
+
+          override suspend fun getAvailableVoices(): List<VoiceProfile> = dynamicVoices
+          override suspend fun testConnection(): ProviderTestResult = ProviderTestResult(true, providerId, 1L, "OK")
+          override fun stop() = Unit
+          override fun dispose() = Unit
+        }
+
+      val router = TtsRouter(builtInProvider = dynamicProvider)
+      val controller =
+        SequentialPlaybackController(
+          ttsRouter = router,
+          cacheManager = cacheManager,
+          audioPlayer = IdleAudioPlayer(),
+          scope = kotlinx.coroutines.CoroutineScope(testDispatcher),
+          enableSingleLookaheadPrefetch = false,
+        )
+      val presetRepo = InMemoryPresetRepository()
+      val vm =
+        EditorViewModel(
+          playbackController = controller,
+          ttsRouter = router,
+          voicePresetRepository = presetRepo,
+        )
+
+      advanceUntilIdle()
+      withContext(Dispatchers.IO) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+      vm.refreshVoicesAndProviders(emptyList())
+      advanceUntilIdle()
+      withContext(Dispatchers.IO) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+
+      vm.onScriptTextChanged("[Male]: Custom voice test.\n[Elder]: Dramatic wisdom.")
+      vm.parseText()
+      advanceUntilIdle()
+      withContext(Dispatchers.Default) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+
+      assertEquals(2, vm.segments.value.size)
+      assertEquals("Male", vm.segments.value[0].appliedPresetName)
+      assertEquals("custom_onyx", vm.segments.value[0].voiceProfileId)
+      assertEquals("Elder", vm.segments.value[1].appliedPresetName)
+
+      // Now simulate custom API voice becoming unavailable -> gracefully falls back to device voice
+      dynamicVoices = listOf(ModelDefaults.defaultEnglishVoice, ModelDefaults.defaultBengaliVoice)
+      vm.refreshVoicesAndProviders(emptyList())
+      advanceUntilIdle()
+      withContext(Dispatchers.IO) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+
+      val fallbackId = vm.segments.value[0].voiceProfileId
+      assertTrue(fallbackId == ModelDefaults.defaultEnglishVoice.id || fallbackId == ModelDefaults.defaultBengaliVoice.id)
+    }
 }
+
+

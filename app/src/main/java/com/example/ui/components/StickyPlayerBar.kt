@@ -1,7 +1,10 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
@@ -21,20 +25,23 @@ import androidx.compose.material.icons.rounded.SettingsInputComponent
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -45,9 +52,9 @@ import com.example.models.PlaybackState
 import com.example.services.audio.CacheStats
 
 /**
- * Sticky bottom studio transport & export bar isolated from text editing recompositions.
- * Respects system navigation bar insets and exposes transport controls, progress,
- * cache stats, full-script WAV/MP3 export, and quick access to the API & Voice Sources Manager.
+ * Clean obsidian & deep teal-slate glass bottom audio studio transport bar.
+ * Features glowing mint Play/Pause hero control, sleek cyan Export Mix button,
+ * minimal transport controls, progress hairline, and system navigation bar insets.
  */
 @Composable
 fun StickyPlayerBar(
@@ -63,13 +70,29 @@ fun StickyPlayerBar(
   onOpenApiManager: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  Surface(
-    modifier = modifier.fillMaxWidth(),
-    color = MaterialTheme.colorScheme.surface,
-    tonalElevation = 8.dp,
-    shadowElevation = 10.dp,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
-    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+  val barShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+  val glassFill =
+    Brush.verticalGradient(
+      listOf(
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+        MaterialTheme.colorScheme.background.copy(alpha = 0.98f),
+      )
+    )
+  val topBorder =
+    Brush.horizontalGradient(
+      listOf(
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f),
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+      )
+    )
+
+  Box(
+    modifier = modifier
+      .fillMaxWidth()
+      .clip(barShape)
+      .background(brush = glassFill, shape = barShape)
+      .border(BorderStroke(1.dp, topBorder), shape = barShape),
   ) {
     Column(
       modifier = Modifier
@@ -80,12 +103,22 @@ fun StickyPlayerBar(
     ) {
       if (playbackState.isGenerating || isExporting) {
         LinearProgressIndicator(
-          modifier = Modifier.fillMaxWidth().height(3.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .clip(RoundedCornerShape(999.dp)),
+          color = MaterialTheme.colorScheme.primary,
+          trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
         )
       } else {
         LinearProgressIndicator(
           progress = { playbackState.progressFraction },
-          modifier = Modifier.fillMaxWidth().height(3.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .clip(RoundedCornerShape(999.dp)),
+          color = MaterialTheme.colorScheme.primary,
+          trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
         )
       }
 
@@ -120,6 +153,10 @@ fun StickyPlayerBar(
 
         TextButton(
           onClick = onOpenApiManager,
+          colors =
+            ButtonDefaults.textButtonColors(
+              contentColor = MaterialTheme.colorScheme.tertiary,
+            ),
           modifier = Modifier
             .minimumInteractiveComponentSize()
             .testTag("open_api_manager_button"),
@@ -127,11 +164,12 @@ fun StickyPlayerBar(
           Icon(
             imageVector = Icons.Rounded.SettingsInputComponent,
             contentDescription = null,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(15.dp),
           )
-          Spacer(modifier = Modifier.width(4.dp))
+          Spacer(modifier = Modifier.width(5.dp))
           Text(
             text = stringResource(R.string.api_sources_action),
+            style = MaterialTheme.typography.labelMedium,
             maxLines = 1,
           )
         }
@@ -144,7 +182,7 @@ fun StickyPlayerBar(
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(4.dp),
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
           IconButton(
             onClick = onSkipPrevious,
@@ -154,12 +192,24 @@ fun StickyPlayerBar(
             Icon(
               imageVector = Icons.Rounded.SkipPrevious,
               contentDescription = stringResource(R.string.player_prev),
+              tint =
+                if (hasSegments && !isExporting) {
+                  MaterialTheme.colorScheme.onSurface
+                } else {
+                  MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                },
             )
           }
 
           FilledIconButton(
             onClick = onTogglePlayPause,
             enabled = hasSegments && !isExporting,
+            shape = CircleShape,
+            colors =
+              IconButtonDefaults.filledIconButtonColors(
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+              ),
             modifier = Modifier
               .size(50.dp)
               .testTag("player_play_pause_button"),
@@ -177,6 +227,7 @@ fun StickyPlayerBar(
                 } else {
                   stringResource(R.string.player_play)
                 },
+              modifier = Modifier.size(26.dp),
             )
           }
 
@@ -188,6 +239,12 @@ fun StickyPlayerBar(
             Icon(
               imageVector = Icons.Rounded.Stop,
               contentDescription = stringResource(R.string.player_stop),
+              tint =
+                if (playbackState.hasActiveSession) {
+                  MaterialTheme.colorScheme.onSurface
+                } else {
+                  MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                },
             )
           }
 
@@ -199,15 +256,35 @@ fun StickyPlayerBar(
             Icon(
               imageVector = Icons.Rounded.SkipNext,
               contentDescription = stringResource(R.string.player_next),
+              tint =
+                if (hasSegments && !isExporting) {
+                  MaterialTheme.colorScheme.onSurface
+                } else {
+                  MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                },
             )
           }
         }
 
-        FilledTonalButton(
+        OutlinedButton(
           onClick = onExportFullScript,
           enabled = hasSegments && !isExporting,
           shape = RoundedCornerShape(12.dp),
-          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+          border =
+            BorderStroke(
+              1.dp,
+              if (hasSegments && !isExporting) {
+                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.68f)
+              } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+              },
+            ),
+          colors =
+            ButtonDefaults.outlinedButtonColors(
+              containerColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+              contentColor = MaterialTheme.colorScheme.tertiary,
+            ),
           modifier = Modifier
             .minimumInteractiveComponentSize()
             .testTag("export_full_audio_button"),
@@ -216,6 +293,7 @@ fun StickyPlayerBar(
             CircularProgressIndicator(
               modifier = Modifier.size(16.dp),
               strokeWidth = 2.dp,
+              color = MaterialTheme.colorScheme.tertiary,
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(stringResource(R.string.action_exporting), maxLines = 1)
@@ -223,10 +301,14 @@ fun StickyPlayerBar(
             Icon(
               imageVector = Icons.Rounded.Download,
               contentDescription = null,
-              modifier = Modifier.size(18.dp),
+              modifier = Modifier.size(17.dp),
             )
             Spacer(modifier = Modifier.width(6.dp))
-            Text(stringResource(R.string.action_export_full), maxLines = 1)
+            Text(
+              text = stringResource(R.string.action_export_full),
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+            )
           }
         }
       }

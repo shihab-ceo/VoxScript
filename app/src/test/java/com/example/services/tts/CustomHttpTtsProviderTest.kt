@@ -173,4 +173,41 @@ class CustomHttpTtsProviderTest {
     assertEquals("Hello", getReq.url.queryParameter("text"))
     assertEquals("alloy", getReq.url.queryParameter("voice"))
   }
+
+  @Test
+  fun `discovers openai compatible voice list on 404 and parses remote gender metadata`() = runBlocking {
+    val fallbackClient =
+      clientWithResponse { req ->
+        Response.Builder()
+          .request(req)
+          .protocol(Protocol.HTTP_1_1)
+          .code(404)
+          .message("Not Found")
+          .body("".toResponseBody("text/plain".toMediaType()))
+          .build()
+      }
+    val openAiVoices = CustomHttpTtsProvider(sampleConfig(), fallbackClient).getAvailableVoices()
+    val remoteIds = openAiVoices.mapNotNull { it.remoteVoiceId }
+    assertTrue(remoteIds.containsAll(listOf("alloy", "onyx", "echo", "nova", "shimmer", "fable")))
+
+    val remoteJsonClient =
+      clientWithResponse { req ->
+        Response.Builder()
+          .request(req)
+          .protocol(Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .body(
+            """{"voices":[{"voice_id":"v_bn_1","name":"Rafi","language":"bn-BD","labels":{"gender":"male"}}]}"""
+              .toResponseBody("application/json".toMediaType())
+          )
+          .build()
+      }
+    val discovered = CustomHttpTtsProvider(sampleConfig(), remoteJsonClient).getAvailableVoices()
+    assertEquals(1, discovered.size)
+    assertEquals("v_bn_1", discovered[0].remoteVoiceId)
+    assertEquals("bn-BD", discovered[0].languageCode)
+    assertTrue(discovered[0].name.contains("male", ignoreCase = true))
+  }
 }
+

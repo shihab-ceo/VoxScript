@@ -1,7 +1,9 @@
 package com.example
 
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
@@ -26,7 +28,10 @@ private const val ROUTE_USER_MANUAL = "user_manual"
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    enableEdgeToEdge()
+    enableEdgeToEdge(
+      statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+      navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+    )
 
     val app = application as VoxScriptApplication
 
@@ -62,6 +67,7 @@ private fun VoxScriptAppRoot(app: VoxScriptApplication) {
           repository = app.providerConfigRepository,
           ttsRouter = app.ttsRouter,
           playbackController = app.playbackController,
+          voicePresetRepository = app.voicePresetRepository,
         ),
     )
 
@@ -95,6 +101,9 @@ private fun VoxScriptAppRoot(app: VoxScriptApplication) {
     composable(ROUTE_API_SOURCES) {
       ApiSourcesScreen(
         viewModel = apiSourcesViewModel,
+        onAssignVoiceToActiveSegment = { voice ->
+          editorViewModel.assignVoiceToActiveSegment(voice.id)
+        },
         onNavigateBack = { navController.popBackStack() },
         onOpenHelpManual = {
           navController.navigate(ROUTE_USER_MANUAL) {

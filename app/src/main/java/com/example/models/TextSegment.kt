@@ -31,6 +31,9 @@ data class TextSegment(
   val errorMessage: String? = null,
   val pitchOverride: Float? = null,
   val rateOverride: Float? = null,
+  val appliedPresetId: String? = null,
+  val appliedPresetName: String? = null,
+  val appliedPresetIsCustom: Boolean = false,
 ) {
   companion object {
     const val DEFAULT_PAUSE_MS = 350

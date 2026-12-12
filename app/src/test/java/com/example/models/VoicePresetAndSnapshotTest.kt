@@ -75,4 +75,93 @@ class VoicePresetAndSnapshotTest {
     assertNotNull(restoredSnap)
     assertEquals(snapshot, restoredSnap)
   }
+
+  @Test
+  fun `resolveVoiceAndParamsForPreset prioritizes exact voice ID then modelName and softens pitch when specialized`() {
+    val voices =
+      listOf(
+        VoiceProfile("dev_en_std", "Device English (Standard)", "en-US", "builtin", isBuiltIn = true),
+        VoiceProfile("api_onyx", "OpenAI: Onyx • Male", "en-US", "api_1", remoteVoiceId = "onyx", isBuiltIn = false),
+        VoiceProfile("api_nova", "OpenAI: Nova • Female", "en-US", "api_1", remoteVoiceId = "nova", isBuiltIn = false),
+      )
+
+    val malePreset = ModelDefaults.builtInCharacterPresets.first { it.name == "Male" }
+    val resolvedMale = ModelDefaults.resolveVoiceAndParamsForPreset(malePreset, voices, "dev_en_std")
+    assertEquals("api_onyx", resolvedMale.voiceProfileId)
+    assertTrue(resolvedMale.matchedSpecializedVoice)
+    // Natural pitch stays gentler when a true Male model matches (0.955f vs raw 0.90f)
+    assertTrue(resolvedMale.pitch in 0.94f..0.98f)
+    assertTrue(resolvedMale.rate in 0.85f..1.15f)
+
+    // Explicit preferredVoiceProfileId overrides keyword/model matching
+    val customMappedMale =
+      malePreset.copy(
+        preferredVoiceProfileId = "api_nova",
+        preferredProviderId = "api_1",
+        preferredModelName = "nova",
+      )
+    val explicitResolved =
+      ModelDefaults.resolveVoiceAndParamsForPreset(customMappedMale, voices, "dev_en_std")
+    assertEquals("api_nova", explicitResolved.voiceProfileId)
+
+    // Missing preferredVoiceProfileId falls back cleanly without crashing
+    val missingPref = malePreset.copy(preferredVoiceProfileId = "deleted_voice_999")
+    val fallbackResolved =
+      ModelDefaults.resolveVoiceAndParamsForPreset(missingPref, voices, "dev_en_std")
+    assertEquals("api_onyx", fallbackResolved.voiceProfileId)
+  }
+
+  @Test
+  fun `clampPresetPitch and clampPresetRate enforce natural bounds and mergePresets preserves built-in order`() {
+    assertEquals(ModelDefaults.NATURAL_PRESET_MIN_PITCH, ModelDefaults.clampPresetPitch(0.55f), 0.0001f)
+    assertEquals(ModelDefaults.NATURAL_PRESET_MAX_PITCH, ModelDefaults.clampPresetPitch(1.60f, allowChildRange = false), 0.0001f)
+    assertEquals(ModelDefaults.NATURAL_CHILD_MAX_PITCH, ModelDefaults.clampPresetPitch(1.60f, allowChildRange = true), 0.0001f)
+    assertEquals(ModelDefaults.NATURAL_PRESET_MIN_RATE, ModelDefaults.clampPresetRate(0.50f), 0.0001f)
+    assertEquals(ModelDefaults.NATURAL_PRESET_MAX_RATE, ModelDefaults.clampPresetRate(1.80f), 0.0001f)
+
+    val builtInOverride =
+      ModelDefaults.builtInCharacterPresets.first { it.id == "preset_female_soft" }.copy(
+        preferredVoiceProfileId = "custom_nova",
+        preferredModelName = "nova",
+        isBuiltIn = false,
+      )
+    val customPreset =
+      VoicePreset(
+        id = "custom_99",
+        name = "Podcast",
+        pitch = 0.95f,
+        rate = 1.0f,
+        isBuiltIn = false,
+      )
+    val merged = ModelDefaults.mergePresets(savedPresets = listOf(builtInOverride, customPreset))
+    assertEquals(6, merged.size)
+    assertEquals("preset_male_deep", merged[0].id)
+    assertEquals("preset_female_soft", merged[1].id)
+    assertTrue(merged[1].isBuiltIn)
+    assertEquals("custom_nova", merged[1].preferredVoiceProfileId)
+    assertEquals("custom_99", merged[5].id)
+  }
+
+  @Test
+  fun `builtInCharacterPresets use gentle natural defaults and match speaker aliases cleanly`() {
+    for (preset in ModelDefaults.builtInCharacterPresets) {
+      val isChild = preset.name == "Child"
+      val maxPitch = if (isChild) 1.22f else 1.08f
+      assertTrue("${preset.name} pitch ${preset.pitch}", preset.pitch in 0.88f..maxPitch)
+      assertTrue("${preset.name} rate ${preset.rate}", preset.rate in 0.90f..1.10f)
+    }
+
+    assertEquals("Narrator", ModelDefaults.matchPresetForSpeakerTag("Narrator")?.name)
+    assertEquals("Narrator", ModelDefaults.matchPresetForSpeakerTag("Storyteller")?.name)
+    assertEquals("Male", ModelDefaults.matchPresetForSpeakerTag("Male")?.name)
+    assertEquals("Male", ModelDefaults.matchPresetForSpeakerTag("King")?.name)
+    assertEquals("Female", ModelDefaults.matchPresetForSpeakerTag("Female")?.name)
+    assertEquals("Child", ModelDefaults.matchPresetForSpeakerTag("Child")?.name)
+    assertEquals("Child", ModelDefaults.matchPresetForSpeakerTag("Boy")?.name)
+    assertEquals("Elder", ModelDefaults.matchPresetForSpeakerTag("Elder")?.name)
+    assertEquals("Elder", ModelDefaults.matchPresetForSpeakerTag("Dramatic")?.name)
+    assertEquals(null, ModelDefaults.matchPresetForSpeakerTag("বাংলা"))
+  }
 }
+
+

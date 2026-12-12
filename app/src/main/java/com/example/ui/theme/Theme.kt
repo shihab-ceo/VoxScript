@@ -1,7 +1,6 @@
 package com.example.ui.theme
 
 import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -13,32 +12,42 @@ import androidx.compose.ui.platform.LocalContext
 
 private val DarkColorScheme =
   darkColorScheme(
-    primary = TealAccent,
-    onPrimary = SlateNavy,
-    primaryContainer = TealContainerDark,
-    onPrimaryContainer = TealOnContainerDark,
-    secondary = AmberWarm,
-    onSecondary = SlateNavy,
-    tertiary = VioletAccent,
-    background = SlateSurfaceDark,
-    onBackground = InkLight,
-    surface = SlateNavy,
-    onSurface = InkLight,
-    surfaceVariant = SlateCardDark,
-    onSurfaceVariant = InkMutedLight,
-    outline = SlateOutlineDark,
+    primary = MintGlow,
+    onPrimary = ObsidianVoid,
+    primaryContainer = MintContainerDark,
+    onPrimaryContainer = MintOnContainerDark,
+    secondary = CyanSoft,
+    onSecondary = ObsidianVoid,
+    secondaryContainer = CyanContainerDark,
+    onSecondaryContainer = CyanOnContainerDark,
+    tertiary = CyanElectric,
+    onTertiary = ObsidianVoid,
+    tertiaryContainer = CyanContainerDark,
+    onTertiaryContainer = CyanOnContainerDark,
+    background = ObsidianVoid,
+    onBackground = InkCrisp,
+    surface = TealSlateSurface,
+    onSurface = InkCrisp,
+    surfaceVariant = TealSlateElevated,
+    onSurfaceVariant = InkSlateMuted,
+    surfaceContainerLowest = TealSlateRecessed,
+    surfaceContainerLow = TealSlateSurface,
+    surfaceContainer = TealSlateElevated,
+    outline = TealSlateGlassOutline,
+    outlineVariant = TealSlateGlassOutline.copy(alpha = 0.5f),
     error = CoralError,
+    errorContainer = CoralContainerDark,
   )
 
 private val LightColorScheme =
   lightColorScheme(
-    primary = TealDeep,
+    primary = MintDeep,
     onPrimary = Color.White,
-    primaryContainer = TealContainerLight,
-    onPrimaryContainer = TealOnContainerLight,
-    secondary = AmberWarm,
+    primaryContainer = MintContainerLight,
+    onPrimaryContainer = MintOnContainerLight,
+    secondary = CyanElectric,
     onSecondary = InkDark,
-    tertiary = VioletAccent,
+    tertiary = CyanSoft,
     background = SlateSurfaceLight,
     onBackground = InkDark,
     surface = SlateCardLight,
@@ -49,9 +58,13 @@ private val LightColorScheme =
     error = CoralError,
   )
 
+/**
+ * Defaults to the dark obsidian & deep teal-slate audio studio theme for a cohesive
+ * flagship console aesthetic while preserving optional light/dynamic theming hooks.
+ */
 @Composable
 fun MyApplicationTheme(
-  darkTheme: Boolean = isSystemInDarkTheme(),
+  darkTheme: Boolean = true,
   dynamicColor: Boolean = false,
   content: @Composable () -> Unit,
 ) {

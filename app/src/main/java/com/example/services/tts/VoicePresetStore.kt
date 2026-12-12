@@ -42,7 +42,6 @@ class DataStoreVoicePresetRepository(
     }
 
   override suspend fun addOrUpdatePreset(preset: VoicePreset) {
-    val normalized = preset.copy(isBuiltIn = false)
     appContext.voicePresetPrefsDataStore.edit { prefs ->
       val current =
         prefs[keyPresetsJson]
@@ -50,10 +49,10 @@ class DataStoreVoicePresetRepository(
           ?.let(ModelJsonSerializer::voicePresetsFromJson)
           .orEmpty()
       val updated =
-        if (current.any { it.id == normalized.id }) {
-          current.map { if (it.id == normalized.id) normalized else it }
+        if (current.any { it.id == preset.id }) {
+          current.map { if (it.id == preset.id) preset else it }
         } else {
-          current + normalized
+          current + preset
         }
       prefs[keyPresetsJson] = ModelJsonSerializer.voicePresetsToJson(updated)
     }

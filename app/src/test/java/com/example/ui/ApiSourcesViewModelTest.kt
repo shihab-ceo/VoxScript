@@ -1,6 +1,7 @@
 package com.example.ui
 
 import com.example.models.ApiProviderConfig
+import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
 import com.example.services.audio.AudioPlayResult
 import com.example.services.audio.CacheManager
@@ -12,6 +13,7 @@ import com.example.services.tts.TtsEngineConstants
 import com.example.services.tts.TtsProvider
 import com.example.services.tts.TtsRouter
 import com.example.services.tts.TtsSynthesisResult
+import com.example.services.tts.VoicePresetRepository
 import com.example.utils.ModelDefaults
 import java.io.File
 import java.nio.file.Files
@@ -153,4 +155,67 @@ class ApiSourcesViewModelTest {
 
     collectJob.cancel()
   }
+
+  @Test
+  fun `assignVoiceToPreset persists voice mapping and testSingleVoice previews cleanly`() =
+    runTest(testDispatcher) {
+      val cacheRoot = Files.createTempDirectory("vox_vm_voice_test").toFile().apply { deleteOnExit() }
+      val cacheManager = CacheManager(cacheRoot)
+      val repo = InMemoryProviderRepository()
+      val presetRepo =
+        object : VoicePresetRepository {
+          private val state = MutableStateFlow<List<VoicePreset>>(emptyList())
+          override val customPresetsFlow: Flow<List<VoicePreset>> = state.asStateFlow()
+
+          override suspend fun addOrUpdatePreset(preset: VoicePreset) {
+            state.value = state.value.filterNot { it.id == preset.id } + preset
+          }
+
+          override suspend fun deletePreset(presetId: String) {
+            state.value = state.value.filterNot { it.id == presetId }
+          }
+        }
+
+      val router = TtsRouter(builtInProvider = StubDeviceTtsProvider())
+      val controller =
+        SequentialPlaybackController(
+          ttsRouter = router,
+          cacheManager = cacheManager,
+          audioPlayer = StubAudioPlayer(),
+          scope = kotlinx.coroutines.CoroutineScope(testDispatcher),
+        )
+
+      val viewModel = ApiSourcesViewModel(repo, router, controller, presetRepo)
+      val presetCollectJob = backgroundScope.launch { viewModel.presets.collect {} }
+      advanceUntilIdle()
+
+      val customVoice =
+        VoiceProfile(
+          id = "api_1_onyx",
+          name = "OpenAI: Onyx • Male",
+          languageCode = "en-US",
+          providerId = "api_1",
+          remoteVoiceId = "onyx",
+          isBuiltIn = false,
+        )
+
+      viewModel.assignVoiceToPreset(customVoice, "preset_male_deep")
+      advanceUntilIdle()
+
+      val updatedMale = viewModel.presets.value.first { it.id == "preset_male_deep" }
+      assertEquals("api_1_onyx", updatedMale.preferredVoiceProfileId)
+      assertEquals("onyx", updatedMale.preferredModelName)
+      assertEquals("api_1", updatedMale.preferredProviderId)
+      assertTrue(updatedMale.isBuiltIn)
+
+      viewModel.testSingleVoice(ModelDefaults.defaultEnglishVoice)
+      advanceUntilIdle()
+      kotlinx.coroutines.withContext(Dispatchers.IO) { kotlinx.coroutines.delay(50L) }
+      advanceUntilIdle()
+      assertEquals(null, viewModel.testingVoiceId.value)
+      assertTrue(viewModel.statusMessage.value?.contains("Previewed") == true)
+
+      presetCollectJob.cancel()
+    }
 }
+

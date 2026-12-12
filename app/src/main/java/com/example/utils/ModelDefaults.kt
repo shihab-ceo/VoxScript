@@ -38,34 +38,52 @@ object ModelDefaults {
 
   val builtInPresetVoices: List<VoiceProfile> = listOf(defaultEnglishVoice, defaultBengaliVoice)
 
+  const val NATURAL_PRESET_MIN_PITCH = 0.85f
+  const val NATURAL_PRESET_MAX_PITCH = 1.20f
+  const val NATURAL_CHILD_MAX_PITCH = 1.26f
+  const val NATURAL_PRESET_MIN_RATE = 0.85f
+  const val NATURAL_PRESET_MAX_RATE = 1.15f
+
   val builtInCharacterPresets: List<VoicePreset> =
     listOf(
       VoicePreset(
         id = "preset_male_deep",
         name = "Male",
         subtitle = "Deep / Natural",
-        pitch = 0.80f,
-        rate = 0.95f,
+        pitch = 0.93f,
+        rate = 0.98f,
+        pauseMs = 400,
+        preferredModelName = "onyx",
         voiceMatchKeywords =
-          listOf("male", "man", "deep", "baritone", "david", "daniel", "guy", "iol", "tpf", "iom"),
+          listOf(
+            "male", "man", "deep", "baritone", "david", "daniel", "guy",
+            "onyx", "echo", "adam", "ryan", "iol", "iom", "tpf", "tpd", "bna",
+          ),
         isBuiltIn = true,
       ),
       VoicePreset(
         id = "preset_female_soft",
         name = "Female",
         subtitle = "Soft / Clear",
-        pitch = 1.14f,
-        rate = 0.98f,
+        pitch = 1.05f,
+        rate = 1.02f,
+        pauseMs = 350,
+        preferredModelName = "nova",
         voiceMatchKeywords =
-          listOf("female", "woman", "soft", "samantha", "aria", "jenny", "sfg", "tpc", "iob", "iol"),
+          listOf(
+            "female", "woman", "soft", "samantha", "aria", "jenny", "nova",
+            "shimmer", "kalpana", "sfg", "tpc", "iob", "iog", "ban",
+          ),
         isBuiltIn = true,
       ),
       VoicePreset(
         id = "preset_child_bright",
         name = "Child",
         subtitle = "High / Bright",
-        pitch = 1.38f,
-        rate = 1.08f,
+        pitch = 1.18f,
+        rate = 1.07f,
+        pauseMs = 280,
+        preferredModelName = "shimmer",
         voiceMatchKeywords = listOf("child", "kid", "boy", "girl", "bright", "youth", "junior"),
         isBuiltIn = true,
       ),
@@ -73,68 +91,260 @@ object ModelDefaults {
         id = "preset_narrator",
         name = "Narrator",
         subtitle = "Studio Balanced",
-        pitch = 0.94f,
-        rate = 0.92f,
-        voiceMatchKeywords = listOf("narrator", "studio", "news", "en-gb", "en-us"),
+        pitch = 1.00f,
+        rate = 1.00f,
+        pauseMs = 450,
+        preferredModelName = "alloy",
+        voiceMatchKeywords =
+          listOf("narrator", "studio", "news", "neural", "alloy", "en-gb", "en-us"),
         isBuiltIn = true,
       ),
       VoicePreset(
         id = "preset_elder",
         name = "Elder",
-        subtitle = "Warm / Measured",
-        pitch = 0.74f,
-        rate = 0.84f,
-        voiceMatchKeywords = listOf("elder", "senior", "wise", "old", "male"),
+        subtitle = "Dramatic / Warm",
+        pitch = 0.90f,
+        rate = 0.92f,
+        pauseMs = 650,
+        preferredModelName = "fable",
+        voiceMatchKeywords = listOf("elder", "dramatic", "senior", "wise", "old", "male", "fable", "onyx"),
         isBuiltIn = true,
       ),
     )
 
+  private val builtInSpeakerTagAliases: Map<String, Set<String>> =
+    mapOf(
+      "preset_narrator" to setOf("narrator", "storyteller", "host", "announcer", "system", "voice 1", "speaker 1"),
+      "preset_male_deep" to setOf("male", "man", "father", "dad", "brother", "king", "hero", "guy", "gentleman"),
+      "preset_female_soft" to setOf("female", "woman", "mother", "mom", "sister", "queen", "lady"),
+      "preset_child_bright" to setOf("child", "kid", "boy", "girl", "son", "daughter", "youth", "junior", "baby"),
+      "preset_elder" to setOf("elder", "dramatic", "old", "senior", "grandpa", "grandfather", "grandma", "wizard", "sage", "wise"),
+    )
+
   /**
-   * Resolves the best available [VoiceProfile.id] for a character [preset], honoring an explicit
-   * [VoicePreset.preferredVoiceProfileId] first, then matching keywords across voice metadata,
-   * and preserving the segment's current language family when possible.
+   * Matches a speaker tag (e.g., "Narrator", "Male", "Female", "Child", "Elder", "Dramatic",
+   * or a user-saved custom preset name) to the closest [VoicePreset].
+   */
+  fun matchPresetForSpeakerTag(
+    speakerLabel: String,
+    presets: List<VoicePreset> = builtInCharacterPresets,
+  ): VoicePreset? {
+    val cleaned = speakerLabel.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+    if (cleaned.isEmpty() || presets.isEmpty()) return null
+
+    // 1. Exact preset name match (supports both built-ins and custom saved presets)
+    presets.firstOrNull { it.name.trim().lowercase(Locale.ROOT) == cleaned }?.let { return it }
+
+    // 2. Semantic token aliases for character archetypes
+    val tokens = cleaned.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }.toSet()
+    for ((presetId, aliases) in builtInSpeakerTagAliases) {
+      if (cleaned in aliases || tokens.any { it in aliases }) {
+        presets.firstOrNull { it.id == presetId }?.let { return it }
+      }
+    }
+
+    // 3. Partial custom preset name match (for meaningful labels >= 3 chars)
+    if (cleaned.length >= 3) {
+      presets
+        .firstOrNull { !it.isBuiltIn && it.name.trim().lowercase(Locale.ROOT).let { n -> n in tokens || cleaned.contains(n) } }
+        ?.let { return it }
+    }
+
+    return null
+  }
+
+  data class ResolvedPresetVoice(
+    val voiceProfileId: String,
+    val pitch: Float,
+    val rate: Float,
+    val matchedSpecializedVoice: Boolean,
+  )
+
+  fun clampPresetPitch(pitch: Float, allowChildRange: Boolean = false): Float {
+    val max = if (allowChildRange) NATURAL_CHILD_MAX_PITCH else NATURAL_PRESET_MAX_PITCH
+    return pitch.coerceIn(NATURAL_PRESET_MIN_PITCH, max)
+  }
+
+  fun clampPresetRate(rate: Float): Float =
+    rate.coerceIn(NATURAL_PRESET_MIN_RATE, NATURAL_PRESET_MAX_RATE)
+
+  /**
+   * Merges built-in character presets with user-saved overrides and custom presets cleanly,
+   * preserving built-in slot ordering while adopting any user-assigned voice profiles.
+   */
+  fun mergePresets(
+    builtIns: List<VoicePreset> = builtInCharacterPresets,
+    savedPresets: List<VoicePreset>,
+  ): List<VoicePreset> {
+    if (savedPresets.isEmpty()) return builtIns
+    val savedById = savedPresets.associateBy { it.id }
+    val builtInIds = builtIns.map { it.id }.toSet()
+
+    val mergedBuiltIns =
+      builtIns.map { builtIn ->
+        val override = savedById[builtIn.id]
+        override?.copy(isBuiltIn = true) ?: builtIn
+      }
+    val extraCustom =
+      savedPresets
+        .filter { it.id !in builtInIds }
+        .map { it.copy(isBuiltIn = false) }
+
+    return mergedBuiltIns + extraCustom
+  }
+
+  /**
+   * Resolves the best available [VoiceProfile.id] for a character [preset] and returns
+   * natural pitch/rate parameters tuned for whether a specialized voice matched or a generic
+   * fallback voice was used.
+   */
+  fun resolveVoiceAndParamsForPreset(
+    preset: VoicePreset,
+    availableVoices: List<VoiceProfile>,
+    fallbackVoiceId: String,
+    preferredLanguageHint: String? = null,
+  ): ResolvedPresetVoice {
+    val isChildPreset =
+      preset.id.contains("child", ignoreCase = true) ||
+        preset.name.contains("child", ignoreCase = true)
+
+    if (availableVoices.isEmpty()) {
+      val basePitch =
+        if (preset.isBuiltIn) clampPresetPitch(preset.pitch, isChildPreset) else clampPitch(preset.pitch)
+      val baseRate =
+        if (preset.isBuiltIn) clampPresetRate(preset.rate) else clampRate(preset.rate)
+      return ResolvedPresetVoice(
+        voiceProfileId = fallbackVoiceId,
+        pitch = basePitch,
+        rate = baseRate,
+        matchedSpecializedVoice = false,
+      )
+    }
+
+    val currentVoice = availableVoices.firstOrNull { it.id == fallbackVoiceId }
+    val targetLangTag =
+      (preset.preferredLanguageCode?.takeIf { it.isNotBlank() }
+        ?: preferredLanguageHint?.takeIf { it.isNotBlank() }
+        ?: currentVoice?.languageCode)
+        .orEmpty()
+    val targetLangPrimary = targetLangTag.substringBefore("-").lowercase(Locale.ROOT)
+
+    var bestVoice: VoiceProfile? = null
+    var bestScore = Int.MIN_VALUE
+    var matchedSpecialized = false
+
+    for (voice in availableVoices) {
+      var score = 0
+      var specializedHit = false
+
+      if (!preset.preferredVoiceProfileId.isNullOrBlank() && voice.id == preset.preferredVoiceProfileId) {
+        score += 1_000
+        specializedHit = true
+      }
+
+      if (!preset.preferredProviderId.isNullOrBlank() && voice.providerId == preset.preferredProviderId) {
+        score += 300
+      }
+
+      val modelHint = preset.preferredModelName?.trim()?.takeIf { it.isNotEmpty() }
+      if (modelHint != null) {
+        val remote = voice.remoteVoiceId.orEmpty()
+        if (remote.equals(modelHint, ignoreCase = true) ||
+          voice.id.contains(modelHint, ignoreCase = true) ||
+          voice.name.contains(modelHint, ignoreCase = true)
+        ) {
+          score += 500
+          specializedHit = true
+        }
+      }
+
+      val voiceLangPrimary = voice.languageCode.substringBefore("-").lowercase(Locale.ROOT)
+      if (targetLangTag.isNotBlank()) {
+        when {
+          voice.languageCode.equals(targetLangTag, ignoreCase = true) -> score += 260
+          targetLangPrimary.isNotBlank() && voiceLangPrimary == targetLangPrimary -> score += 190
+        }
+      }
+
+      if (preset.voiceMatchKeywords.isNotEmpty()) {
+        val camelSeparated =
+          "${voice.id} ${voice.name} ${voice.remoteVoiceId.orEmpty()} ${voice.languageCode}"
+            .replace(CAMEL_CASE_REGEX, "$1 $2")
+        val searchable = camelSeparated.lowercase(Locale.ROOT)
+        val tokens = searchable.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }.toSet()
+        if (
+          preset.voiceMatchKeywords.any { kw ->
+            val cleanKw = kw.lowercase(Locale.ROOT)
+            if (cleanKw.contains('-') || cleanKw.contains('_')) {
+              searchable.contains(cleanKw)
+            } else {
+              cleanKw in tokens
+            }
+          }
+        ) {
+          score += 200
+          specializedHit = true
+        }
+      }
+
+      val isHighQualityOrCustom =
+        !voice.isBuiltIn ||
+          voice.name.contains("neural", ignoreCase = true) ||
+          voice.name.contains("hq", ignoreCase = true) ||
+          voice.name.contains("studio", ignoreCase = true)
+      if (isHighQualityOrCustom) {
+        score += 40
+      }
+
+      // Slight tie-breaker preferring current voice if scores are otherwise tied
+      if (voice.id == fallbackVoiceId) {
+        score += 10
+      }
+
+      if (score > bestScore) {
+        bestScore = score
+        bestVoice = voice
+        matchedSpecialized = specializedHit
+      }
+    }
+
+    val chosen = bestVoice ?: currentVoice ?: availableVoices.first()
+
+    val resolvedPitch: Float
+    val resolvedRate: Float
+    if (preset.isBuiltIn) {
+      val clampedBasePitch = clampPresetPitch(preset.pitch, allowChildRange = isChildPreset)
+      val clampedBaseRate = clampPresetRate(preset.rate)
+      if (matchedSpecialized) {
+        // Real specialized voice matched: keep pitch/rate very gentle to preserve natural voice timbre
+        resolvedPitch =
+          clampPresetPitch(1.0f + (clampedBasePitch - 1.0f) * 0.45f, allowChildRange = isChildPreset)
+        resolvedRate = clampPresetRate(1.0f + (clampedBaseRate - 1.0f) * 0.65f)
+      } else {
+        resolvedPitch = clampedBasePitch
+        resolvedRate = clampedBaseRate
+      }
+    } else {
+      resolvedPitch = clampPitch(preset.pitch)
+      resolvedRate = clampRate(preset.rate)
+    }
+
+    return ResolvedPresetVoice(
+      voiceProfileId = chosen.id,
+      pitch = resolvedPitch,
+      rate = resolvedRate,
+      matchedSpecializedVoice = matchedSpecialized,
+    )
+  }
+
+  /**
+   * Convenience wrapper returning only the matched [VoiceProfile.id].
    */
   fun resolveBestVoiceForPreset(
     preset: VoicePreset,
     availableVoices: List<VoiceProfile>,
     fallbackVoiceId: String,
-  ): String {
-    if (availableVoices.isEmpty()) return fallbackVoiceId
-
-    preset.preferredVoiceProfileId?.let { preferredId ->
-      if (availableVoices.any { it.id == preferredId }) {
-        return preferredId
-      }
-    }
-
-    val currentVoice = availableVoices.firstOrNull { it.id == fallbackVoiceId }
-    val currentLangPrefix = currentVoice?.languageCode?.substringBefore("-")?.lowercase(Locale.ROOT)
-    val sameLangVoices =
-      if (currentLangPrefix != null) {
-        availableVoices.filter {
-          it.languageCode.substringBefore("-").lowercase(Locale.ROOT) == currentLangPrefix
-        }.ifEmpty { availableVoices }
-      } else {
-        availableVoices
-      }
-
-    if (preset.voiceMatchKeywords.isNotEmpty()) {
-      for (pool in listOf(sameLangVoices, availableVoices)) {
-        val matched =
-          pool.firstOrNull { voice ->
-            val searchable =
-              "${voice.id} ${voice.name} ${voice.remoteVoiceId.orEmpty()} ${voice.languageCode}"
-                .lowercase(Locale.ROOT)
-            preset.voiceMatchKeywords.any { kw -> searchable.contains(kw.lowercase(Locale.ROOT)) }
-          }
-        if (matched != null) {
-          return matched.id
-        }
-      }
-    }
-
-    return currentVoice?.id ?: availableVoices.first().id
-  }
+  ): String = resolveVoiceAndParamsForPreset(preset, availableVoices, fallbackVoiceId).voiceProfileId
 
   fun clampPitch(pitch: Float): Float =
     pitch.coerceIn(VoiceProfile.MIN_PITCH, VoiceProfile.MAX_PITCH)
@@ -174,4 +384,7 @@ object ModelDefaults {
       priority = config.priority.coerceAtLeast(1),
       timeoutMs = config.timeoutMs.coerceIn(2_000L, 60_000L),
     )
+
+  private val CAMEL_CASE_REGEX = Regex("([a-z0-9])([A-Z])")
+  private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")
 }

@@ -9,6 +9,7 @@ import com.example.services.tts.TtsErrorType
 import com.example.services.tts.TtsRouter
 import com.example.services.tts.TtsSynthesisResult
 import com.example.utils.ModelDefaults
+import com.example.utils.VoiceMapper
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +65,45 @@ class SequentialPlaybackController(
   fun updateSegments(newSegments: List<TextSegment>) {
     _segments.value = newSegments
     _playbackState.update { it.copy(totalSegments = newSegments.size) }
+  }
+
+  fun updateIdleStatusMessage(message: String) {
+    _playbackState.update { state ->
+      if (!state.isPlaying && !state.isGenerating && !state.isPaused) {
+        state.copy(progressMessage = message, lastError = null)
+      } else {
+        state
+      }
+    }
+  }
+
+  /**
+   * Plays a short one-shot sample using [voice] across [ttsRouter] and [audioPlayer] so users can
+   * preview any installed neural/device voice or custom HTTP API voice directly from settings.
+   * Returns `null` on success or an error description on failure.
+   */
+  suspend fun previewVoiceSample(voice: VoiceProfile, sampleText: String): String? {
+    stop()
+    val outcome =
+      ttsRouter.synthesizeWithFallback(
+        text = sampleText,
+        voiceProfile = voice,
+        providerConfigs = providerConfigs,
+        pitch = voice.pitch,
+        rate = voice.rate,
+        outputFile = if (voice.isBuiltIn) null else cacheManager.resolveTargetFile("preview_${voice.id.hashCode()}"),
+        allowFallbackToDevice = !voice.isBuiltIn,
+      )
+    return when (val res = outcome.result) {
+      is TtsSynthesisResult.SpokenDirectly -> null
+      is TtsSynthesisResult.AudioFile -> {
+        when (val playRes = audioPlayer.playFile(res.filePath)) {
+          AudioPlayResult.Completed, AudioPlayResult.Stopped -> null
+          is AudioPlayResult.Error -> playRes.message
+        }
+      }
+      is TtsSynthesisResult.Failure -> res.message
+    }
   }
 
   fun updateVoiceAndProviderContext(
@@ -333,7 +373,7 @@ class SequentialPlaybackController(
   }
 
   private suspend fun synthesizeForExportIfNeeded(segment: TextSegment): Pair<File?, String?> {
-    val voice = resolveVoice(segment.voiceProfileId)
+    val voice = resolveVoice(segment)
     val cached = resolveCachedFileForSegment(segment, voice)
     if (cached != null) {
       updateSegmentReady(segment.id, cached.absolutePath)
@@ -388,7 +428,7 @@ class SequentialPlaybackController(
 
         val segment = listSnapshot[index]
         currentActiveIndex = index
-        val voice = resolveVoice(segment.voiceProfileId)
+        val voice = resolveVoice(segment)
 
         // 1. Check cache or synthesize current segment
         var cachedFile = resolveCachedFileForSegment(segment, voice)
@@ -456,7 +496,7 @@ class SequentialPlaybackController(
         // (keeps concurrency capped at <= 2 segments and avoids colliding with direct OS speak)
         if (!spokenDirectly && enableSingleLookaheadPrefetch && index + 1 < _segments.value.size) {
           val nextSeg = _segments.value[index + 1]
-          val nextVoice = resolveVoice(nextSeg.voiceProfileId)
+          val nextVoice = resolveVoice(nextSeg)
           if (!nextVoice.isBuiltIn && resolveCachedFileForSegment(nextSeg, nextVoice) == null) {
             prefetchJob?.cancel()
             prefetchJob =
@@ -587,10 +627,18 @@ class SequentialPlaybackController(
     }
   }
 
-  private fun resolveVoice(voiceProfileId: String): VoiceProfile =
-    availableVoices.firstOrNull { it.id == voiceProfileId }
+  private fun resolveVoice(segment: TextSegment): VoiceProfile {
+    availableVoices.firstOrNull { it.id == segment.voiceProfileId }?.let { return it }
+    val fallbackId =
+      VoiceMapper.resolveVoiceForSegment(
+        speakerLabel = segment.speakerLabel,
+        text = segment.text,
+        availableVoices = availableVoices,
+      )
+    return availableVoices.firstOrNull { it.id == fallbackId }
       ?: availableVoices.firstOrNull()
       ?: ModelDefaults.defaultEnglishVoice
+  }
 
   private fun updateSegmentStatus(
     segmentId: String,

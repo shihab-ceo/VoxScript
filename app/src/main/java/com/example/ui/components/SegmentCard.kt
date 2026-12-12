@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,23 +13,23 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MergeType
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -53,6 +54,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.models.SegmentStatus
 import com.example.models.TextSegment
@@ -62,9 +64,9 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Isolated studio segment card for a single [TextSegment].
- * Features tap-to-select preset targeting, inline text editing, voice assignment,
- * single-segment audio download, and custom rotary studio dials for Pitch, Speed, and Pause.
+ * Flagship dark studio card for a single [TextSegment].
+ * Combines obsidian & deep teal-slate glass framing, clean speaker & status hierarchy,
+ * inline script editing, voice model selection, and tactile rotary knobs for Pitch, Speed, and Pause.
  */
 @Composable
 fun SegmentCard(
@@ -93,45 +95,25 @@ fun SegmentCard(
 
   val effectivePitch = segment.pitchOverride ?: assignedVoice.pitch
   val effectiveRate = segment.rateOverride ?: assignedVoice.rate
+  val cardShape = RoundedCornerShape(18.dp)
 
-  val border =
-    when {
-      isCurrentSegment -> BorderStroke(1.8.dp, MaterialTheme.colorScheme.primary)
-      isSelectedSegment -> BorderStroke(1.4.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.8f))
-      else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-    }
-
-  Card(
+  Box(
     modifier = modifier
       .fillMaxWidth()
+      .studioGlassCard(
+        shape = cardShape,
+        highlighted = isSelectedSegment,
+        isPlaying = isCurrentSegment,
+        borderWidth = if (isCurrentSegment || isSelectedSegment) 1.5.dp else 1.dp,
+      )
       .clickable(onClick = onSelectSegment)
       .testTag("segment_card_${segment.index}"),
-    shape = RoundedCornerShape(18.dp),
-    border = border,
-    colors =
-      CardDefaults.cardColors(
-        containerColor =
-          when {
-            isCurrentSegment -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
-            isSelectedSegment -> MaterialTheme.colorScheme.surface
-            else -> MaterialTheme.colorScheme.surface
-          }
-      ),
-    elevation =
-      CardDefaults.cardElevation(
-        defaultElevation =
-          when {
-            isCurrentSegment -> 4.dp
-            isSelectedSegment -> 2.dp
-            else -> 1.dp
-          }
-      ),
   ) {
     Column(
       modifier = Modifier.padding(14.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      // Top row: Speaker chip + Status badge + Play / Download / Overflow actions
+      // Top header: Speaker label + concise state badges + Play/Download/Overflow controls
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -139,17 +121,26 @@ fun SegmentCard(
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
           modifier = Modifier.weight(1f),
         ) {
           Surface(
             shape = RoundedCornerShape(8.dp),
             color =
-              if (isSelectedSegment) {
-                MaterialTheme.colorScheme.primaryContainer
+              if (isSelectedSegment || isCurrentSegment) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
               } else {
-                MaterialTheme.colorScheme.surfaceVariant
+                MaterialTheme.colorScheme.background.copy(alpha = 0.65f)
               },
+            border =
+              BorderStroke(
+                1.dp,
+                if (isSelectedSegment || isCurrentSegment) {
+                  MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                } else {
+                  MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                },
+              ),
           ) {
             Text(
               text =
@@ -157,19 +148,43 @@ fun SegmentCard(
                   stringResource(R.string.segment_default_speaker, segment.index + 1)
                 },
               style = MaterialTheme.typography.labelMedium,
-              fontWeight = FontWeight.SemiBold,
+              fontWeight = FontWeight.Bold,
               color =
-                if (isSelectedSegment) {
-                  MaterialTheme.colorScheme.onPrimaryContainer
+                if (isSelectedSegment || isCurrentSegment) {
+                  MaterialTheme.colorScheme.primary
                 } else {
-                  MaterialTheme.colorScheme.onSurfaceVariant
+                  MaterialTheme.colorScheme.onSurface
                 },
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             )
           }
-          SegmentStatusBadge(status = segment.status)
+
+          if (isSelectedSegment) {
+            Surface(
+              shape = RoundedCornerShape(999.dp),
+              color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.48f)),
+              modifier = Modifier.testTag("segment_active_badge_${segment.index}"),
+            ) {
+              Text(
+                text = stringResource(R.string.segment_active_target),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+              )
+            }
+          }
+
+          if (segment.status != SegmentStatus.PENDING) {
+            SegmentStatusBadge(
+              status = segment.status,
+              appliedPresetName = segment.appliedPresetName,
+              hasCachedFile = !segment.cachedAudioPath.isNullOrBlank(),
+            )
+          }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -204,9 +219,9 @@ fun SegmentCard(
               contentDescription = stringResource(R.string.action_download_segment),
               tint =
                 if (!isExporting) {
-                  MaterialTheme.colorScheme.secondary
+                  MaterialTheme.colorScheme.tertiary
                 } else {
-                  MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                  MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                 },
             )
           }
@@ -218,6 +233,7 @@ fun SegmentCard(
               Icon(
                 imageVector = Icons.Rounded.MoreVert,
                 contentDescription = "Segment actions",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
             DropdownMenu(
@@ -235,7 +251,7 @@ fun SegmentCard(
               if (canMergeNext) {
                 DropdownMenuItem(
                   text = { Text(stringResource(R.string.action_merge_next)) },
-                  leadingIcon = { Icon(Icons.Rounded.MergeType, contentDescription = null) },
+                  leadingIcon = { Icon(Icons.AutoMirrored.Rounded.MergeType, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     onMergeNextClick()
@@ -255,7 +271,7 @@ fun SegmentCard(
         }
       }
 
-      // Segment text (tap-to-edit isolation)
+      // Segment text display / inline editor
       if (isEditingText) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           OutlinedTextField(
@@ -303,8 +319,9 @@ fun SegmentCard(
               isEditingText = true
             }
             .testTag("segment_text_display_${segment.index}"),
-          shape = RoundedCornerShape(10.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.background.copy(alpha = 0.54f),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
         ) {
           Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -321,49 +338,90 @@ fun SegmentCard(
             Icon(
               imageVector = Icons.Rounded.Edit,
               contentDescription = "Edit text",
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.size(16.dp),
+              tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+              modifier = Modifier.size(15.dp),
             )
           }
         }
       }
 
-      // Voice Selector button
-      OutlinedButton(
-        onClick = {
-          onSelectSegment()
-          onOpenVoicePicker()
-        },
-        modifier = Modifier
-          .fillMaxWidth()
-          .minimumInteractiveComponentSize()
-          .testTag("voice_selector_${segment.index}"),
-        shape = RoundedCornerShape(10.dp),
+      // Voice Selector pill + Applied Preset Badge
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Icon(
-          imageVector = Icons.Rounded.RecordVoiceOver,
-          contentDescription = null,
-          modifier = Modifier.size(16.dp),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = "${assignedVoice.name} (${assignedVoice.languageCode})",
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          style = MaterialTheme.typography.labelLarge,
-          modifier = Modifier.weight(1f),
-        )
+        OutlinedButton(
+          onClick = {
+            onSelectSegment()
+            onOpenVoicePicker()
+          },
+          modifier = Modifier
+            .weight(1f)
+            .minimumInteractiveComponentSize()
+            .testTag("voice_selector_${segment.index}"),
+          shape = RoundedCornerShape(11.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+          colors =
+            ButtonDefaults.outlinedButtonColors(
+              containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.48f),
+              contentColor = MaterialTheme.colorScheme.onSurface,
+            ),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.RecordVoiceOver,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = "${assignedVoice.name} (${assignedVoice.languageCode})",
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.weight(1f),
+          )
+        }
+
+        if (!segment.appliedPresetName.isNullOrBlank()) {
+          val presetBadgeLabel =
+            if (segment.appliedPresetIsCustom) {
+              stringResource(R.string.preset_custom_badge_format, segment.appliedPresetName)
+            } else {
+              stringResource(R.string.preset_badge_format, segment.appliedPresetName)
+            }
+          Surface(
+            shape = RoundedCornerShape(11.dp),
+            color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.48f)),
+            modifier = Modifier
+              .widthIn(max = 152.dp)
+              .testTag("segment_preset_badge_${segment.index}"),
+          ) {
+            Text(
+              text = presetBadgeLabel,
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.tertiary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.padding(horizontal = 9.dp, vertical = 9.dp),
+            )
+          }
+        }
       }
 
-      // Studio Rotary Knobs Strip: Pitch, Speed (Rate), Pause
+      // Recessed Obsidian Studio Console for Tactile Rotary Knobs (Pitch, Speed, Pause)
       Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.16f)),
+        color = MaterialTheme.colorScheme.background.copy(alpha = 0.68f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.34f)),
       ) {
         Column(
-          modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
           horizontalAlignment = Alignment.CenterHorizontally,
           verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -420,8 +478,8 @@ fun SegmentCard(
           }
           Text(
             text = stringResource(R.string.knob_reset_hint),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.56f),
           )
         }
       }
@@ -438,7 +496,11 @@ fun SegmentCard(
 }
 
 @Composable
-private fun SegmentStatusBadge(status: SegmentStatus) {
+private fun SegmentStatusBadge(
+  status: SegmentStatus,
+  appliedPresetName: String? = null,
+  hasCachedFile: Boolean = false,
+) {
   val (containerColor, contentColor, label) =
     when (status) {
       SegmentStatus.PENDING ->
@@ -449,16 +511,24 @@ private fun SegmentStatusBadge(status: SegmentStatus) {
         )
       SegmentStatus.GENERATING ->
         Triple(
-          MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f),
-          MaterialTheme.colorScheme.secondary,
+          MaterialTheme.colorScheme.tertiary.copy(alpha = 0.18f),
+          MaterialTheme.colorScheme.tertiary,
           "Rendering",
         )
       SegmentStatus.READY ->
-        Triple(
-          MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-          MaterialTheme.colorScheme.primary,
-          "Cached",
-        )
+        if (!hasCachedFile && !appliedPresetName.isNullOrBlank()) {
+          Triple(
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+            MaterialTheme.colorScheme.primary,
+            "$appliedPresetName ready",
+          )
+        } else {
+          Triple(
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+            MaterialTheme.colorScheme.primary,
+            "Cached",
+          )
+        }
       SegmentStatus.PLAYING ->
         Triple(
           MaterialTheme.colorScheme.primary,
@@ -473,7 +543,7 @@ private fun SegmentStatusBadge(status: SegmentStatus) {
         )
       SegmentStatus.ERROR ->
         Triple(
-          MaterialTheme.colorScheme.error.copy(alpha = 0.15f),
+          MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
           MaterialTheme.colorScheme.error,
           "Error",
         )
@@ -488,7 +558,9 @@ private fun SegmentStatusBadge(status: SegmentStatus) {
       style = MaterialTheme.typography.labelSmall,
       fontWeight = FontWeight.SemiBold,
       color = contentColor,
-      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
     )
   }
 }
@@ -503,6 +575,7 @@ fun VoicePickerDialog(
 ) {
   AlertDialog(
     onDismissRequest = onDismiss,
+    containerColor = MaterialTheme.colorScheme.surface,
     title = { Text(stringResource(R.string.voice_picker_title)) },
     text = {
       LazyColumn(
@@ -519,10 +592,19 @@ fun VoicePickerDialog(
             shape = RoundedCornerShape(10.dp),
             color =
               if (isSelected) {
-                MaterialTheme.colorScheme.primaryContainer
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
               } else {
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
               },
+            border =
+              BorderStroke(
+                1.dp,
+                if (isSelected) {
+                  MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                } else {
+                  MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                },
+              ),
           ) {
             Row(
               modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),

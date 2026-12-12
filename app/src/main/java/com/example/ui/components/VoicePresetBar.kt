@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,9 +24,11 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,8 +51,8 @@ import com.example.models.VoicePreset
 import java.util.Locale
 
 /**
- * Horizontal studio Voice Preset Bar featuring built-in character presets (Male, Female,
- * Child, Narrator, Elder) and user-saved custom presets persisted locally.
+ * Sleek dark studio Character Presets bar with obsidian glass chips, glowing mint active border,
+ * active target segment pill, and Save Preset action.
  */
 @Composable
 fun VoicePresetBar(
@@ -61,16 +65,16 @@ fun VoicePresetBar(
   onDeleteCustomPreset: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  Surface(
-    modifier = modifier.fillMaxWidth(),
-    shape = RoundedCornerShape(16.dp),
-    color = MaterialTheme.colorScheme.surface,
-    tonalElevation = 2.dp,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)),
+  val shape = RoundedCornerShape(18.dp)
+
+  Box(
+    modifier = modifier
+      .fillMaxWidth()
+      .studioGlassCard(shape = shape),
   ) {
     Column(
-      modifier = Modifier.padding(vertical = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
+      modifier = Modifier.padding(vertical = 11.dp),
+      verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
       Row(
         modifier = Modifier
@@ -81,7 +85,7 @@ fun VoicePresetBar(
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
           modifier = Modifier.weight(1f),
         ) {
           Icon(
@@ -90,27 +94,60 @@ fun VoicePresetBar(
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(16.dp),
           )
-          Column {
+          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
               text = stringResource(R.string.voice_presets_title),
-              style = MaterialTheme.typography.labelLarge,
-              fontWeight = FontWeight.SemiBold,
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSurface,
             )
-            Text(
-              text =
-                targetSegmentLabel
-                  ?: stringResource(R.string.voice_presets_hint),
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
+            if (targetSegmentLabel != null) {
+              Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)),
+                modifier = Modifier.testTag("preset_target_badge"),
+              ) {
+                Text(
+                  text = targetSegmentLabel,
+                  style = MaterialTheme.typography.labelSmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.tertiary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+              }
+            } else {
+              Text(
+                text = stringResource(R.string.voice_presets_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
           }
         }
 
-        TextButton(
+        OutlinedButton(
           onClick = onOpenSavePresetDialog,
           enabled = canSavePreset,
+          shape = RoundedCornerShape(10.dp),
+          contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+          border =
+            BorderStroke(
+              1.dp,
+              if (canSavePreset) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+              } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+              },
+            ),
+          colors =
+            ButtonDefaults.outlinedButtonColors(
+              contentColor = MaterialTheme.colorScheme.primary,
+            ),
           modifier = Modifier
             .minimumInteractiveComponentSize()
             .testTag("save_custom_preset_button"),
@@ -118,10 +155,13 @@ fun VoicePresetBar(
           Icon(
             imageVector = Icons.Rounded.BookmarkAdd,
             contentDescription = null,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(15.dp),
           )
           Spacer(modifier = Modifier.width(4.dp))
-          Text(stringResource(R.string.action_save_preset))
+          Text(
+            text = stringResource(R.string.action_save_preset),
+            style = MaterialTheme.typography.labelMedium,
+          )
         }
       }
 
@@ -153,15 +193,15 @@ private fun VoicePresetChip(
 ) {
   val containerColor =
     if (isSelected) {
-      MaterialTheme.colorScheme.primaryContainer
+      MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
     } else {
-      MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+      MaterialTheme.colorScheme.background.copy(alpha = 0.62f)
     }
   val border =
     if (isSelected) {
       BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
     } else {
-      BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+      BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.42f))
     }
 
   Surface(
@@ -187,22 +227,23 @@ private fun VoicePresetChip(
         Icon(
           imageVector = Icons.Rounded.Star,
           contentDescription = "Custom preset",
-          tint = MaterialTheme.colorScheme.secondary,
-          modifier = Modifier.size(14.dp),
+          tint = MaterialTheme.colorScheme.tertiary,
+          modifier = Modifier.size(13.dp),
         )
       }
-      Column {
+      Column(modifier = Modifier.widthIn(max = 148.dp)) {
         Text(
           text = preset.name,
           style = MaterialTheme.typography.labelLarge,
           fontWeight = FontWeight.SemiBold,
           color =
             if (isSelected) {
-              MaterialTheme.colorScheme.onPrimaryContainer
+              MaterialTheme.colorScheme.primary
             } else {
               MaterialTheme.colorScheme.onSurface
             },
           maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
         val detail =
           preset.subtitle.ifBlank {
@@ -213,11 +254,12 @@ private fun VoicePresetChip(
           style = MaterialTheme.typography.labelSmall,
           color =
             if (isSelected) {
-              MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f)
+              MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
             } else {
               MaterialTheme.colorScheme.onSurfaceVariant
             },
           maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
       }
       if (onDelete != null) {
@@ -230,7 +272,7 @@ private fun VoicePresetChip(
           Icon(
             imageVector = Icons.Rounded.Close,
             contentDescription = "Delete preset ${preset.name}",
-            modifier = Modifier.size(15.dp),
+            modifier = Modifier.size(14.dp),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
@@ -243,6 +285,7 @@ private fun VoicePresetChip(
 fun SaveCustomPresetDialog(
   previewPitch: Float,
   previewRate: Float,
+  previewPauseMs: Int,
   previewVoiceName: String,
   onConfirmSave: (String) -> Unit,
   onDismiss: () -> Unit,
@@ -251,6 +294,7 @@ fun SaveCustomPresetDialog(
 
   AlertDialog(
     onDismissRequest = onDismiss,
+    containerColor = MaterialTheme.colorScheme.surface,
     title = { Text(stringResource(R.string.dialog_save_preset_title)) },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -258,10 +302,11 @@ fun SaveCustomPresetDialog(
           text =
             String.format(
               Locale.US,
-              "Voice: %s\nPitch: %.2fx  •  Speed: %.2fx",
+              "Voice: %s\nPitch: %.2fx  •  Speed: %.2fx  •  Pause: %dms",
               previewVoiceName,
               previewPitch,
               previewRate,
+              previewPauseMs,
             ),
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -270,7 +315,7 @@ fun SaveCustomPresetDialog(
           value = presetName,
           onValueChange = { presetName = it },
           label = { Text(stringResource(R.string.label_preset_name)) },
-          placeholder = { Text("e.g., Documentary Host") },
+          placeholder = { Text("e.g., My Voice 1") },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()

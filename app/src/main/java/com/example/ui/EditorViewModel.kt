@@ -23,6 +23,7 @@ import com.example.utils.ModelDefaults
 import com.example.utils.ParseMode
 import com.example.utils.ScriptParser
 import com.example.utils.SegmentEditor
+import com.example.utils.VoiceMapper
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -84,10 +85,13 @@ class EditorViewModel(
   private val _isParsing = MutableStateFlow(false)
   val isParsing: StateFlow<Boolean> = _isParsing.asStateFlow()
 
-  private val _customPresets = MutableStateFlow<List<VoicePreset>>(emptyList())
+  private val _savedPresets = MutableStateFlow<List<VoicePreset>>(emptyList())
   val allPresets: StateFlow<List<VoicePreset>> =
-    combine(_customPresets) { customLists ->
-      ModelDefaults.builtInCharacterPresets + customLists[0]
+    combine(_savedPresets) { lists ->
+      ModelDefaults.mergePresets(
+        builtIns = ModelDefaults.builtInCharacterPresets,
+        savedPresets = lists[0],
+      )
     }.stateIn(
       scope = viewModelScope,
       started = SharingStarted.Eagerly,
@@ -110,6 +114,7 @@ class EditorViewModel(
   val playbackState: StateFlow<PlaybackState> = playbackController.playbackState
   val cacheStats: StateFlow<CacheStats> = playbackController.cacheStats
 
+  private val _manualSpeakerVoiceOverrides = MutableStateFlow<Map<String, String>>(emptyMap())
   private var currentProviderConfigs: List<ApiProviderConfig> = emptyList()
   private val _workspaceInitialized = MutableStateFlow(false)
 
@@ -124,8 +129,10 @@ class EditorViewModel(
   private fun observeCustomPresets() {
     val repo = voicePresetRepository ?: return
     viewModelScope.launch {
-      repo.customPresetsFlow.collectLatest { custom ->
-        _customPresets.value = custom
+      repo.customPresetsFlow.collectLatest { saved ->
+        _savedPresets.value = saved
+        val merged = ModelDefaults.mergePresets(ModelDefaults.builtInCharacterPresets, saved)
+        reconcileSegmentsWithVoicesAndPresets(_availableVoices.value, merged)
       }
     }
   }
@@ -221,6 +228,90 @@ class EditorViewModel(
         }
       _availableVoices.value = voices
       playbackController.updateVoiceAndProviderContext(voices, configs)
+      reconcileSegmentsWithVoicesAndPresets(voices, allPresets.value)
+    }
+  }
+
+  private fun reconcileSegmentsWithVoicesAndPresets(
+    voices: List<VoiceProfile>,
+    presets: List<VoicePreset>,
+  ) {
+    val list = segments.value
+    if (list.isEmpty() || voices.isEmpty()) return
+
+    val validIds = voices.map { it.id }.toSet()
+    val presetById = presets.associateBy { it.id }
+    val updatedMap = _speakerToVoiceMap.value.toMutableMap()
+    var anyChanged = false
+
+    val reconciled =
+      list.map { seg ->
+        val hasValidVoice = seg.voiceProfileId in validIds
+        val linkedPreset = seg.appliedPresetId?.let { presetById[it] }
+        val textLangHint =
+          if (VoiceMapper.containsSignificantBengali(seg.text)) "bn-BD" else null
+
+        when {
+          // If linked preset now points to a different explicit preferred voice ID that is available, adopt it
+          linkedPreset != null &&
+            !linkedPreset.preferredVoiceProfileId.isNullOrBlank() &&
+            linkedPreset.preferredVoiceProfileId in validIds &&
+            seg.voiceProfileId != linkedPreset.preferredVoiceProfileId -> {
+            anyChanged = true
+            val resolved =
+              ModelDefaults.resolveVoiceAndParamsForPreset(
+                preset = linkedPreset,
+                availableVoices = voices,
+                fallbackVoiceId = seg.voiceProfileId,
+                preferredLanguageHint = textLangHint,
+              )
+            if (seg.speakerLabel.isNotBlank()) {
+              updatedMap[seg.speakerLabel] = resolved.voiceProfileId
+            }
+            seg.copy(
+              voiceProfileId = resolved.voiceProfileId,
+              pitchOverride = resolved.pitch,
+              rateOverride = resolved.rate,
+              cachedAudioPath = null,
+              status = if (seg.status == SegmentStatus.ERROR) SegmentStatus.PENDING else seg.status,
+              errorMessage = null,
+            )
+          }
+          // If the segment's assigned voice disappeared (deleted API or uninstalled voice), fall back safely
+          !hasValidVoice -> {
+            anyChanged = true
+            val fallbackId =
+              if (linkedPreset != null) {
+                ModelDefaults.resolveVoiceAndParamsForPreset(
+                  preset = linkedPreset,
+                  availableVoices = voices,
+                  fallbackVoiceId = voices.first().id,
+                  preferredLanguageHint = textLangHint,
+                ).voiceProfileId
+              } else {
+                VoiceMapper.resolveVoiceForSegment(
+                  speakerLabel = seg.speakerLabel,
+                  text = seg.text,
+                  availableVoices = voices,
+                )
+              }
+            if (seg.speakerLabel.isNotBlank()) {
+              updatedMap[seg.speakerLabel] = fallbackId
+            }
+            seg.copy(
+              voiceProfileId = fallbackId,
+              cachedAudioPath = null,
+              status = SegmentStatus.PENDING,
+              errorMessage = null,
+            )
+          }
+          else -> seg
+        }
+      }
+
+    if (anyChanged) {
+      _speakerToVoiceMap.value = updatedMap
+      playbackController.updateSegments(reconciled)
     }
   }
 
@@ -237,6 +328,7 @@ class EditorViewModel(
   fun loadSampleScript() {
     _rawScriptText.value = DEFAULT_SAMPLE_SCRIPT
     _parseMode.value = ParseMode.SPEAKER_TAGS
+    _manualSpeakerVoiceOverrides.value = emptyMap()
     parseText()
   }
 
@@ -244,6 +336,7 @@ class EditorViewModel(
     playbackController.stop()
     _rawScriptText.value = ""
     _speakerToVoiceMap.value = emptyMap()
+    _manualSpeakerVoiceOverrides.value = emptyMap()
     _selectedSegmentId.value = null
     _selectedPresetId.value = null
     playbackController.updateSegments(emptyList())
@@ -259,8 +352,9 @@ class EditorViewModel(
     val raw = _rawScriptText.value
     val mode = _parseMode.value
     val voices = _availableVoices.value
-    val explicitMap = _speakerToVoiceMap.value
+    val explicitMap = _manualSpeakerVoiceOverrides.value
     val existing = segments.value
+    val currentPresets = allPresets.value
 
     _isParsing.value = true
     val parsed =
@@ -271,6 +365,7 @@ class EditorViewModel(
           mode = mode,
           availableVoices = voices,
           explicitSpeakerMap = explicitMap,
+          presets = currentPresets,
         )
       }
     _speakerToVoiceMap.value = parsed.speakerToVoiceMap
@@ -279,11 +374,19 @@ class EditorViewModel(
       _selectedSegmentId.value
         ?.takeIf { id -> parsed.segments.any { it.id == id } }
         ?: parsed.segments.firstOrNull()?.id
+    val selectedSeg = parsed.segments.firstOrNull { it.id == _selectedSegmentId.value }
+    _selectedPresetId.value = selectedSeg?.appliedPresetId
     _isParsing.value = false
   }
 
   fun selectSegment(segmentId: String) {
     _selectedSegmentId.value = segmentId
+    val seg = segments.value.firstOrNull { it.id == segmentId }
+    _selectedPresetId.value = seg?.appliedPresetId
+    if (seg != null) {
+      val label = seg.speakerLabel.ifBlank { "Segment ${seg.index + 1}" }
+      playbackController.updateIdleStatusMessage("Target: #${seg.index + 1} $label")
+    }
   }
 
   fun applyPresetToSelectedSegment(preset: VoicePreset) {
@@ -296,17 +399,29 @@ class EditorViewModel(
     _selectedSegmentId.value = target.id
     _selectedPresetId.value = preset.id
 
-    val resolvedVoiceId =
-      ModelDefaults.resolveBestVoiceForPreset(
+    // Reset paused session if user switched voice preset so next Play uses fresh preset parameters
+    if (playbackState.value.isPaused) {
+      playbackController.stop()
+    }
+
+    val textLangHint =
+      if (VoiceMapper.containsSignificantBengali(target.text)) "bn-BD" else null
+    val resolved =
+      ModelDefaults.resolveVoiceAndParamsForPreset(
         preset = preset,
         availableVoices = _availableVoices.value,
         fallbackVoiceId = target.voiceProfileId,
+        preferredLanguageHint = textLangHint,
       )
 
     if (target.speakerLabel.isNotBlank()) {
+      _manualSpeakerVoiceOverrides.value =
+        _manualSpeakerVoiceOverrides.value.toMutableMap().apply {
+          remove(target.speakerLabel)
+        }
       _speakerToVoiceMap.value =
         _speakerToVoiceMap.value.toMutableMap().apply {
-          put(target.speakerLabel, resolvedVoiceId)
+          put(target.speakerLabel, resolved.voiceProfileId)
         }
     }
 
@@ -314,56 +429,105 @@ class EditorViewModel(
       SegmentEditor.updateSegment(
         segments = list,
         segmentId = target.id,
-        voiceProfileId = resolvedVoiceId,
-        pitchOverride = preset.pitch,
-        rateOverride = preset.rate,
+        voiceProfileId = resolved.voiceProfileId,
+        pauseAfterMs = preset.pauseMs,
+        pitchOverride = resolved.pitch,
+        rateOverride = resolved.rate,
+        appliedPresetId = preset.id,
+        appliedPresetName = preset.name,
+        appliedPresetIsCustom = !preset.isBuiltIn,
+        statusOverride = SegmentStatus.READY,
       )
     playbackController.updateSegments(updated)
+    val matchedVoiceName =
+      _availableVoices.value.firstOrNull { it.id == resolved.voiceProfileId }?.name
+    val statusMsg =
+      if (resolved.matchedSpecializedVoice && matchedVoiceName != null) {
+        "${preset.name} preset → ${matchedVoiceName.substringBefore(" •")}"
+      } else {
+        "${preset.name} preset applied to #${target.index + 1}"
+      }
+    playbackController.updateIdleStatusMessage(statusMsg)
+  }
+
+  fun assignVoiceToActiveSegment(voiceProfileId: String) {
+    val list = segments.value
+    val target =
+      list.firstOrNull { it.id == _selectedSegmentId.value }
+        ?: list.firstOrNull()
+        ?: return
+    updateSegmentVoice(target.id, voiceProfileId)
   }
 
   fun saveCustomPreset(name: String) {
     val cleanName = name.trim()
     if (cleanName.isEmpty()) return
 
+    val list = segments.value
     val target =
-      segments.value.firstOrNull { it.id == _selectedSegmentId.value }
-        ?: segments.value.firstOrNull()
+      list.firstOrNull { it.id == _selectedSegmentId.value }
+        ?: list.firstOrNull()
         ?: return
     val voice = _availableVoices.value.firstOrNull { it.id == target.voiceProfileId }
     val pitch = target.pitchOverride ?: voice?.pitch ?: VoiceProfile.DEFAULT_PITCH
     val rate = target.rateOverride ?: voice?.rate ?: VoiceProfile.DEFAULT_RATE
+    val pauseMs = target.pauseAfterMs
 
     val preset =
       VoicePreset(
         id = "custom_${System.currentTimeMillis()}",
         name = cleanName,
-        subtitle = String.format(Locale.US, "P %.2fx • S %.2fx", pitch, rate),
+        subtitle = String.format(Locale.US, "P %.2fx • S %.2fx • %dms", pitch, rate, pauseMs),
         pitch = pitch,
         rate = rate,
+        pauseMs = pauseMs,
         preferredVoiceProfileId = target.voiceProfileId,
+        preferredModelName = voice?.remoteVoiceId,
+        preferredProviderId = voice?.providerId,
+        preferredLanguageCode = voice?.languageCode,
         isBuiltIn = false,
       )
 
     _selectedPresetId.value = preset.id
+    val updated =
+      SegmentEditor.updateSegment(
+        segments = list,
+        segmentId = target.id,
+        appliedPresetId = preset.id,
+        appliedPresetName = preset.name,
+        appliedPresetIsCustom = true,
+      )
+    playbackController.updateSegments(updated)
+
     if (voicePresetRepository != null) {
       viewModelScope.launch {
         voicePresetRepository.addOrUpdatePreset(preset)
       }
     } else {
-      _customPresets.value = _customPresets.value + preset
+      _savedPresets.value = _savedPresets.value + preset
     }
+    playbackController.updateIdleStatusMessage("Saved custom preset \"$cleanName\"")
   }
 
   fun deleteCustomPreset(presetId: String) {
     if (_selectedPresetId.value == presetId) {
       _selectedPresetId.value = null
     }
+    val clearedSegments =
+      segments.value.map { seg ->
+        if (seg.appliedPresetId == presetId) {
+          seg.copy(appliedPresetId = null, appliedPresetName = null, appliedPresetIsCustom = false)
+        } else {
+          seg
+        }
+      }
+    playbackController.updateSegments(clearedSegments)
     if (voicePresetRepository != null) {
       viewModelScope.launch {
         voicePresetRepository.deletePreset(presetId)
       }
     } else {
-      _customPresets.value = _customPresets.value.filterNot { it.id == presetId }
+      _savedPresets.value = _savedPresets.value.filterNot { it.id == presetId }
     }
   }
 
@@ -375,8 +539,13 @@ class EditorViewModel(
 
   fun updateSegmentVoice(segmentId: String, voiceProfileId: String) {
     _selectedSegmentId.value = segmentId
+    _selectedPresetId.value = null
     val target = segments.value.firstOrNull { it.id == segmentId }
     if (target != null && target.speakerLabel.isNotBlank()) {
+      _manualSpeakerVoiceOverrides.value =
+        _manualSpeakerVoiceOverrides.value.toMutableMap().apply {
+          put(target.speakerLabel, voiceProfileId)
+        }
       _speakerToVoiceMap.value =
         _speakerToVoiceMap.value.toMutableMap().apply {
           put(target.speakerLabel, voiceProfileId)
@@ -387,6 +556,7 @@ class EditorViewModel(
         segments = segments.value,
         segmentId = segmentId,
         voiceProfileId = voiceProfileId,
+        clearAppliedPreset = true,
       )
     playbackController.updateSegments(updated)
   }
@@ -399,6 +569,7 @@ class EditorViewModel(
         segments = segments.value,
         segmentId = segmentId,
         pitchOverride = pitch,
+        clearAppliedPreset = true,
       )
     playbackController.updateSegments(updated)
   }
@@ -411,17 +582,20 @@ class EditorViewModel(
         segments = segments.value,
         segmentId = segmentId,
         rateOverride = rate,
+        clearAppliedPreset = true,
       )
     playbackController.updateSegments(updated)
   }
 
   fun updateSegmentPause(segmentId: String, pauseAfterMs: Int) {
     _selectedSegmentId.value = segmentId
+    _selectedPresetId.value = null
     val updated =
       SegmentEditor.updateSegment(
         segments = segments.value,
         segmentId = segmentId,
         pauseAfterMs = pauseAfterMs,
+        clearAppliedPreset = true,
       )
     playbackController.updateSegments(updated)
   }
@@ -440,17 +614,33 @@ class EditorViewModel(
     val updated = SegmentEditor.removeSegment(segments.value, index = index)
     playbackController.updateSegments(updated)
     if (_selectedSegmentId.value != null && updated.none { it.id == _selectedSegmentId.value }) {
-      _selectedSegmentId.value = updated.firstOrNull()?.id
+      val fallback = updated.firstOrNull()
+      _selectedSegmentId.value = fallback?.id
+      _selectedPresetId.value = fallback?.appliedPresetId
     }
   }
 
   fun playFromSegment(index: Int) {
-    segments.value.getOrNull(index)?.let { _selectedSegmentId.value = it.id }
+    segments.value.getOrNull(index)?.let { seg ->
+      _selectedSegmentId.value = seg.id
+      _selectedPresetId.value = seg.appliedPresetId
+    }
     playbackController.play(startIndex = index)
   }
 
   fun togglePlayPause() {
-    playbackController.togglePlayPause()
+    val state = playbackState.value
+    if (state.isPlaying || state.isPaused) {
+      playbackController.togglePlayPause()
+    } else {
+      val list = segments.value
+      val targetIndex =
+        _selectedSegmentId.value
+          ?.let { selId -> list.indexOfFirst { it.id == selId } }
+          ?.takeIf { it >= 0 }
+          ?: 0
+      playbackController.play(startIndex = targetIndex)
+    }
   }
 
   fun stopPlayback() {

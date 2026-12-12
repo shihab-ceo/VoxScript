@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -45,9 +46,10 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Custom-drawn, touch-draggable circular studio dial (270-degree sweep) with tick marks,
- * glowing active arc, center readout, and double-tap-to-reset.
- * Updates smoothly at 60fps locally during drag and commits [onValueCommitted] on release.
+ * Tactile, hardware-inspired circular rotary studio dial (270-degree sweep) featuring:
+ * precision perimeter tick marks, glowing mint/cyan active arc, recessed obsidian machined
+ * dial cap with subtle top specular rim, luminous pointer indicator, and double-tap reset.
+ * Updates locally at 60fps during drag and commits [onValueCommitted] on release.
  */
 @Composable
 fun RotaryStudioKnob(
@@ -60,7 +62,7 @@ fun RotaryStudioKnob(
   onValueCommitted: (Float) -> Unit,
   modifier: Modifier = Modifier,
   stepSize: Float = 0f,
-  knobSize: Dp = 64.dp,
+  knobSize: Dp = 66.dp,
   accentColor: Color = MaterialTheme.colorScheme.primary,
   testTagName: String? = null,
 ) {
@@ -96,15 +98,17 @@ fun RotaryStudioKnob(
 
   val formattedValue = valueFormatter(snappedDisplayValue)
 
-  val trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
-  val tickInactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
-  val dialSurfaceColor = MaterialTheme.colorScheme.surfaceVariant
-  val dialRimColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+  val trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.34f)
+  val tickInactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
+  val capTopColor = MaterialTheme.colorScheme.surfaceVariant
+  val capBottomColor = MaterialTheme.colorScheme.background
+  val capInnerRim = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+  val dialShadow = MaterialTheme.colorScheme.background.copy(alpha = 0.85f)
 
   Column(
     modifier = modifier.padding(vertical = 2.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.spacedBy(2.dp),
+    verticalArrangement = Arrangement.spacedBy(4.dp),
   ) {
     Box(
       modifier =
@@ -152,7 +156,6 @@ fun RotaryStudioKnob(
               },
               onDrag = { change, dragAmount ->
                 change.consume()
-                // Dragging up or right increases the dial; down or left decreases
                 val deltaPx = (-dragAmount.y + dragAmount.x * 0.65f)
                 val deltaFraction = deltaPx / dragTravelPx
                 localFraction = (localFraction + deltaFraction).coerceIn(0f, 1f)
@@ -164,8 +167,8 @@ fun RotaryStudioKnob(
       Canvas(modifier = Modifier.fillMaxSize()) {
         val minDim = size.minDimension
         val center = Offset(size.width / 2f, size.height / 2f)
-        val arcStrokePx = minDim * 0.085f
-        val arcRadius = (minDim / 2f) - arcStrokePx * 1.45f
+        val arcStrokePx = minDim * 0.082f
+        val arcRadius = (minDim / 2f) - arcStrokePx * 1.48f
         val arcTopLeft = Offset(center.x - arcRadius, center.y - arcRadius)
         val arcSize = Size(arcRadius * 2f, arcRadius * 2f)
 
@@ -173,26 +176,27 @@ fun RotaryStudioKnob(
         val fullSweep = 270f
         val activeSweep = fullSweep * localFraction
 
-        // Perimeter studio tick marks (11 ticks across 270 degrees)
-        val tickCount = 11
-        val tickOuterR = (minDim / 2f) - 1.5f
-        val tickInnerR = tickOuterR - minDim * 0.055f
+        // 13 precision perimeter ticks across 270 degrees
+        val tickCount = 13
+        val tickOuterR = (minDim / 2f) - 1f
+        val tickInnerR = tickOuterR - minDim * 0.052f
         for (i in 0 until tickCount) {
           val tickFrac = i / (tickCount - 1).toFloat()
           val deg = startAngle + tickFrac * fullSweep
           val rad = (deg * PI / 180.0).toFloat()
           val pStart = Offset(center.x + cos(rad) * tickInnerR, center.y + sin(rad) * tickInnerR)
           val pEnd = Offset(center.x + cos(rad) * tickOuterR, center.y + sin(rad) * tickOuterR)
+          val isMajor = i == 0 || i == tickCount - 1 || i == tickCount / 2
           drawLine(
             color = if (tickFrac <= localFraction + 0.02f) accentColor else tickInactiveColor,
             start = pStart,
             end = pEnd,
-            strokeWidth = if (i == 0 || i == tickCount - 1 || i == tickCount / 2) 2.2f else 1.4f,
+            strokeWidth = if (isMajor) 2.2f else 1.25f,
             cap = StrokeCap.Round,
           )
         }
 
-        // Background track arc
+        // Recessed track arc
         drawArc(
           color = trackColor,
           startAngle = startAngle,
@@ -203,16 +207,16 @@ fun RotaryStudioKnob(
           style = Stroke(width = arcStrokePx, cap = StrokeCap.Round),
         )
 
-        // Glowing active arc (halo + crisp core)
+        // Glowing active arc (soft neon bloom + crisp luminous core)
         if (activeSweep > 1f) {
           drawArc(
-            color = accentColor.copy(alpha = if (isDragging) 0.42f else 0.25f),
+            color = accentColor.copy(alpha = if (isDragging) 0.45f else 0.24f),
             startAngle = startAngle,
             sweepAngle = activeSweep,
             useCenter = false,
             topLeft = arcTopLeft,
             size = arcSize,
-            style = Stroke(width = arcStrokePx * 2.1f, cap = StrokeCap.Round),
+            style = Stroke(width = arcStrokePx * 2.25f, cap = StrokeCap.Round),
           )
           drawArc(
             color = accentColor,
@@ -225,42 +229,57 @@ fun RotaryStudioKnob(
           )
         }
 
-        // Inner matte dial cap
-        val capRadius = arcRadius - arcStrokePx * 1.15f
+        // Machined obsidian dial cap with subtle top-lit radial depth
+        val capRadius = arcRadius - arcStrokePx * 1.12f
         drawCircle(
-          color = dialSurfaceColor,
+          color = dialShadow,
+          radius = capRadius + 1.5f,
+          center = center.copy(y = center.y + 1.2f),
+        )
+        drawCircle(
+          brush =
+            Brush.verticalGradient(
+              colors = listOf(capTopColor, capBottomColor),
+              startY = center.y - capRadius,
+              endY = center.y + capRadius,
+            ),
           radius = capRadius,
           center = center,
         )
         drawCircle(
-          color = if (isDragging) accentColor.copy(alpha = 0.8f) else dialRimColor,
+          color = if (isDragging) accentColor.copy(alpha = 0.85f) else capInnerRim,
           radius = capRadius,
           center = center,
-          style = Stroke(width = 1.6f),
+          style = Stroke(width = 1.4f),
         )
 
-        // Rotating pointer dot near inner rim
+        // Glowing indicator dot near rim
         val pointerDeg = startAngle + activeSweep
         val pointerRad = (pointerDeg * PI / 180.0).toFloat()
-        val dotDistance = capRadius - minDim * 0.08f
+        val dotDistance = capRadius - minDim * 0.085f
         val dotCenter =
           Offset(
             x = center.x + cos(pointerRad) * dotDistance,
             y = center.y + sin(pointerRad) * dotDistance,
           )
         drawCircle(
+          color = accentColor.copy(alpha = 0.4f),
+          radius = minDim * 0.065f,
+          center = dotCenter,
+        )
+        drawCircle(
           color = accentColor,
-          radius = minDim * 0.042f,
+          radius = minDim * 0.038f,
           center = dotCenter,
         )
       }
 
-      // Center value readout
+      // Crisp tabular value readout inside dial
       Text(
         text = formattedValue,
         style =
           MaterialTheme.typography.labelSmall.copy(
-            fontSize = 10.sp,
+            fontSize = 10.5.sp,
             fontWeight = FontWeight.Bold,
             fontFeatureSettings = "tnum",
           ),
@@ -277,7 +296,7 @@ fun RotaryStudioKnob(
     Text(
       text = label,
       style = MaterialTheme.typography.labelSmall,
-      fontWeight = FontWeight.Medium,
+      fontWeight = FontWeight.SemiBold,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       maxLines = 1,
       overflow = TextOverflow.Ellipsis,

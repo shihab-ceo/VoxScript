@@ -1,5 +1,6 @@
 package com.example.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -46,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -63,6 +65,8 @@ import com.example.ui.components.SegmentCard
 import com.example.ui.components.StickyPlayerBar
 import com.example.ui.components.VoicePickerDialog
 import com.example.ui.components.VoicePresetBar
+import com.example.ui.components.studioBackdrop
+import com.example.ui.components.studioGlassCard
 import com.example.utils.ModelDefaults
 
 /**
@@ -117,7 +121,10 @@ fun MultiVoiceEditorScreen(
   }
 
   Scaffold(
-    modifier = modifier.fillMaxSize(),
+    modifier = modifier
+      .fillMaxSize()
+      .studioBackdrop(),
+    containerColor = Color.Transparent,
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     topBar = {
@@ -127,23 +134,23 @@ fun MultiVoiceEditorScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Icon(
-              imageVector = Icons.Rounded.GraphicEq,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.primary,
-            )
-            Column {
-              Text(
-                text = stringResource(R.string.editor_title),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-              )
-              Text(
-                text = stringResource(R.string.editor_subtitle),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.GraphicEq,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(6.dp).size(18.dp),
               )
             }
+            Text(
+              text = stringResource(R.string.editor_title),
+              style = MaterialTheme.typography.titleLarge,
+              fontWeight = FontWeight.Bold,
+            )
           }
         },
         actions = {
@@ -154,6 +161,7 @@ fun MultiVoiceEditorScreen(
             Icon(
               imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
               contentDescription = stringResource(R.string.action_help_manual),
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
           IconButton(
@@ -163,12 +171,13 @@ fun MultiVoiceEditorScreen(
             Icon(
               imageVector = Icons.Rounded.Tune,
               contentDescription = stringResource(R.string.api_sources_action),
+              tint = MaterialTheme.colorScheme.tertiary,
             )
           }
         },
         colors =
           TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = Color.Transparent,
           ),
       )
     },
@@ -258,10 +267,12 @@ fun MultiVoiceEditorScreen(
         ?: ModelDefaults.defaultEnglishVoice
     val previewPitch = activeSegment?.pitchOverride ?: voice.pitch
     val previewRate = activeSegment?.rateOverride ?: voice.rate
+    val previewPauseMs = activeSegment?.pauseAfterMs ?: TextSegment.DEFAULT_PAUSE_MS
 
     SaveCustomPresetDialog(
       previewPitch = previewPitch,
       previewRate = previewRate,
+      previewPauseMs = previewPauseMs,
       previewVoiceName = voice.name,
       onConfirmSave = { name ->
         viewModel.saveCustomPreset(name)
@@ -447,12 +458,11 @@ private fun StickyPlayerSlot(
 
 @Composable
 private fun EmptySegmentsStateCard() {
-  Surface(
+  Box(
     modifier = Modifier
       .fillMaxWidth()
+      .studioGlassCard(shape = RoundedCornerShape(18.dp))
       .testTag("empty_segments_card"),
-    shape = RoundedCornerShape(16.dp),
-    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
   ) {
     Column(
       modifier = Modifier.padding(24.dp),

@@ -306,13 +306,12 @@ class BuiltInDeviceTtsProvider(
         return@withContext discoverLocaleFallbackVoices(tts)
       }
 
-      // Prioritize offline, English, and Bengali voices first while capping extreme list bloat
+      // Prioritize English & Bengali, higher/neural voice quality first, then offline availability
       val sortedVoices =
         rawVoices
           .filter { it.locale != null && it.name.isNotBlank() }
           .sortedWith(
             compareBy<Voice>(
-              { it.isNetworkConnectionRequired },
               {
                 val lang = it.locale.language.lowercase(Locale.ROOT)
                 when (lang) {
@@ -321,6 +320,8 @@ class BuiltInDeviceTtsProvider(
                   else -> 2
                 }
               },
+              { -it.quality },
+              { it.isNetworkConnectionRequired },
               { it.locale.toLanguageTag() },
               { it.name },
             )
@@ -335,9 +336,43 @@ class BuiltInDeviceTtsProvider(
         val tag = voice.locale.toLanguageTag()
         val offlineTag = if (!voice.isNetworkConnectionRequired) "Offline" else "Network"
         val displayLang = voice.locale.getDisplayLanguage(Locale.ENGLISH).ifBlank { tag }
+        val lowerName = voice.name.lowercase(Locale.ROOT)
+        val featuresJoined = voice.features.orEmpty().joinToString(" ").lowercase(Locale.ROOT)
+        val isNeuralOrHq =
+          voice.quality >= Voice.QUALITY_HIGH ||
+            lowerName.contains("neural") ||
+            lowerName.contains("studio") ||
+            lowerName.contains("wavenet")
+        val qualityTag = if (isNeuralOrHq) "HQ" else "Std"
+
+        val genderHint =
+          when {
+            featuresJoined.contains("female") ||
+              lowerName.contains("female") ||
+              lowerName.contains("-sfg-") ||
+              lowerName.contains("-tpc-") ||
+              lowerName.contains("-iob-") ||
+              lowerName.contains("-iog-") -> "Female"
+            featuresJoined.contains("male") ||
+              lowerName.contains("male") ||
+              lowerName.contains("-iol-") ||
+              lowerName.contains("-iom-") ||
+              lowerName.contains("-tpf-") ||
+              lowerName.contains("-tpd-") -> "Male"
+            else -> null
+          }
+
+        val label =
+          buildList {
+            add("$displayLang ($tag)")
+            add(qualityTag)
+            add(offlineTag)
+            if (genderHint != null) add(genderHint)
+          }.joinToString(" • ")
+
         VoiceProfile(
           id = "device_${voice.name}",
-          name = "$displayLang ($tag) • $offlineTag",
+          name = label,
           languageCode = tag,
           providerId = providerId,
           remoteVoiceId = voice.name,

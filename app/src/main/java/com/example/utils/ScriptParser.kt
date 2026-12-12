@@ -2,8 +2,10 @@ package com.example.utils
 
 import com.example.models.SegmentStatus
 import com.example.models.TextSegment
+import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
 import com.example.services.audio.AudioEngineConstants
+import com.example.services.tts.TtsEngineConstants
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -32,6 +34,7 @@ object ScriptParser {
     explicitSpeakerMap: Map<String, String> = emptyMap(),
     defaultVoiceId: String? = null,
     defaultPauseMs: Int = AudioEngineConstants.DEFAULT_SILENCE_PAUSE_MS,
+    presets: List<VoicePreset> = ModelDefaults.builtInCharacterPresets,
   ): ParsedScriptResult {
     val trimmedInput = rawText.trim()
     if (trimmedInput.isEmpty()) {
@@ -43,6 +46,9 @@ object ScriptParser {
     }
 
     val safeVoices = availableVoices.ifEmpty { ModelDefaults.builtInPresetVoices }
+    val validVoiceIds = safeVoices.map { it.id }.toSet()
+    val normalizedExplicit =
+      explicitSpeakerMap.entries.associate { (k, v) -> VoiceMapper.normalizeKey(k) to v }
     val safePause = ModelDefaults.clampPauseMs(defaultPauseMs)
 
     val rawChunks: List<Pair<String, String>> =
@@ -67,11 +73,11 @@ object ScriptParser {
         availableVoices = safeVoices,
         explicitSpeakerMap = explicitSpeakerMap,
         defaultVoiceId = defaultVoiceId,
-      )
+      ).toMutableMap()
 
     val segments =
       rawChunks.mapIndexed { index, (speaker, spokenText) ->
-        val voiceId =
+        val fallbackVoiceId =
           VoiceMapper.resolveVoiceForSegment(
             speakerLabel = speaker,
             text = spokenText,
@@ -79,17 +85,62 @@ object ScriptParser {
             speakerToVoiceMap = speakerVoiceMap,
             defaultVoiceId = defaultVoiceId,
           )
-        TextSegment(
-          id = nextSegmentId(index),
-          index = index,
-          speakerLabel = speaker,
-          text = spokenText,
-          voiceProfileId = voiceId,
-          pauseAfterMs = safePause,
-          status = SegmentStatus.PENDING,
-          cachedAudioPath = null,
-          errorMessage = null,
-        )
+        val matchedPreset =
+          if (mode == ParseMode.SPEAKER_TAGS && speaker.isNotBlank() && presets.isNotEmpty()) {
+            ModelDefaults.matchPresetForSpeakerTag(speaker, presets)
+          } else {
+            null
+          }
+
+        if (matchedPreset != null) {
+          val explicitId =
+            normalizedExplicit[VoiceMapper.normalizeKey(speaker)]?.takeIf { it in validVoiceIds }
+          val textLangHint =
+            if (VoiceMapper.containsSignificantBengali(spokenText)) {
+              TtsEngineConstants.DEFAULT_LANGUAGE_BN_BD
+            } else {
+              null
+            }
+          val resolved =
+            ModelDefaults.resolveVoiceAndParamsForPreset(
+              preset = matchedPreset,
+              availableVoices = safeVoices,
+              fallbackVoiceId = fallbackVoiceId,
+              preferredLanguageHint = textLangHint,
+            )
+          val finalVoiceId = explicitId ?: resolved.voiceProfileId
+          if (speaker.isNotBlank()) {
+            speakerVoiceMap[speaker] = finalVoiceId
+          }
+          TextSegment(
+            id = nextSegmentId(index),
+            index = index,
+            speakerLabel = speaker,
+            text = spokenText,
+            voiceProfileId = finalVoiceId,
+            pauseAfterMs = matchedPreset.pauseMs ?: safePause,
+            pitchOverride = resolved.pitch,
+            rateOverride = resolved.rate,
+            appliedPresetId = matchedPreset.id,
+            appliedPresetName = matchedPreset.name,
+            appliedPresetIsCustom = !matchedPreset.isBuiltIn,
+            status = SegmentStatus.PENDING,
+            cachedAudioPath = null,
+            errorMessage = null,
+          )
+        } else {
+          TextSegment(
+            id = nextSegmentId(index),
+            index = index,
+            speakerLabel = speaker,
+            text = spokenText,
+            voiceProfileId = fallbackVoiceId,
+            pauseAfterMs = safePause,
+            status = SegmentStatus.PENDING,
+            cachedAudioPath = null,
+            errorMessage = null,
+          )
+        }
       }
 
     return ParsedScriptResult(
@@ -111,6 +162,7 @@ object ScriptParser {
     explicitSpeakerMap: Map<String, String> = emptyMap(),
     defaultVoiceId: String? = null,
     defaultPauseMs: Int = AudioEngineConstants.DEFAULT_SILENCE_PAUSE_MS,
+    presets: List<VoicePreset> = ModelDefaults.builtInCharacterPresets,
   ): ParsedScriptResult {
     val parsed =
       parse(
@@ -120,6 +172,7 @@ object ScriptParser {
         explicitSpeakerMap = explicitSpeakerMap,
         defaultVoiceId = defaultVoiceId,
         defaultPauseMs = defaultPauseMs,
+        presets = presets,
       )
     if (existingSegments.isEmpty() || parsed.segments.isEmpty()) {
       return parsed

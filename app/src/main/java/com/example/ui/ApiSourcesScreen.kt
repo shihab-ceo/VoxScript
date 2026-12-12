@@ -1,6 +1,7 @@
 package com.example.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,29 +21,39 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderDelete
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,6 +76,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -73,27 +85,36 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.models.ApiProviderConfig
+import com.example.models.VoicePreset
 import com.example.models.VoiceProfile
 import com.example.services.audio.CacheStats
 import com.example.services.tts.ProviderTestResult
 import com.example.ui.components.ApiProviderEditorDialog
+import com.example.ui.components.studioBackdrop
+import com.example.ui.components.studioGlassCard
 
 /**
  * API & Voice Sources Manager screen.
- * Allows inspecting built-in free device TTS & voices, adding/editing/toggling/reordering/
- * testing/deleting custom HTTP TTS APIs, and inspecting/clearing the local audio cache.
+ * Allows inspecting & previewing built-in free device/neural TTS voices,
+ * adding/editing/toggling/reordering/testing custom HTTP/OpenAI/Piper/Kokoro TTS APIs,
+ * mapping any discovered voice to Character Presets or the active script segment,
+ * and inspecting/clearing the local audio cache.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ApiSourcesScreen(
   viewModel: ApiSourcesViewModel,
   onNavigateBack: () -> Unit,
+  onAssignVoiceToActiveSegment: (VoiceProfile) -> Unit = {},
   onOpenHelpManual: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val builtInVoices by viewModel.builtInVoices.collectAsStateWithLifecycle()
+  val customVoicesByProvider by viewModel.customVoicesByProvider.collectAsStateWithLifecycle()
+  val presets by viewModel.presets.collectAsStateWithLifecycle()
   val builtInTestResult by viewModel.builtInTestResult.collectAsStateWithLifecycle()
   val isTestingBuiltIn by viewModel.isTestingBuiltIn.collectAsStateWithLifecycle()
+  val testingVoiceId by viewModel.testingVoiceId.collectAsStateWithLifecycle()
   val providerConfigs by viewModel.providerConfigs.collectAsStateWithLifecycle()
   val customTestResults by viewModel.customTestResults.collectAsStateWithLifecycle()
   val testingProviderIds by viewModel.testingProviderIds.collectAsStateWithLifecycle()
@@ -103,6 +124,8 @@ fun ApiSourcesScreen(
   val snackbarHostState = remember { SnackbarHostState() }
   var showAddEditDialog by remember { mutableStateOf(false) }
   var editingConfig by remember { mutableStateOf<ApiProviderConfig?>(null) }
+  var inspectedVoice by remember { mutableStateOf<VoiceProfile?>(null) }
+  var localSnackMessage by remember { mutableStateOf<String?>(null) }
 
   LaunchedEffect(statusMessage) {
     statusMessage?.let { msg ->
@@ -111,8 +134,18 @@ fun ApiSourcesScreen(
     }
   }
 
+  LaunchedEffect(localSnackMessage) {
+    localSnackMessage?.let { msg ->
+      snackbarHostState.showSnackbar(msg)
+      localSnackMessage = null
+    }
+  }
+
   Scaffold(
-    modifier = modifier.fillMaxSize(),
+    modifier = modifier
+      .fillMaxSize()
+      .studioBackdrop(),
+    containerColor = Color.Transparent,
     contentWindowInsets = WindowInsets.safeDrawing,
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     topBar = {
@@ -161,7 +194,7 @@ fun ApiSourcesScreen(
         },
         colors =
           TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = Color.Transparent,
           ),
       )
     },
@@ -180,6 +213,18 @@ fun ApiSourcesScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
       ) {
+        // Quick Guide Card for Neural & Custom Voice Setup
+        item(key = "voice_setup_guide_card") {
+          VoiceSetupGuideCard(
+            mappedPresetCount = presets.count { !it.preferredVoiceProfileId.isNullOrBlank() },
+            totalPresetCount = presets.size,
+            onQuickAddApi = {
+              editingConfig = null
+              showAddEditDialog = true
+            },
+          )
+        }
+
         // Section A: Built-In Free Device TTS
         item(key = "builtin_tts_card") {
           BuiltInDeviceTtsCard(
@@ -187,6 +232,7 @@ fun ApiSourcesScreen(
             testResult = builtInTestResult,
             isTesting = isTestingBuiltIn,
             onTestClick = viewModel::testBuiltInDeviceTts,
+            onSelectVoice = { inspectedVoice = it },
           )
         }
 
@@ -237,6 +283,7 @@ fun ApiSourcesScreen(
           ) { index, config ->
             CustomApiProviderCard(
               config = config,
+              voices = customVoicesByProvider[config.id].orEmpty(),
               canMoveUp = index > 0,
               canMoveDown = index < providerConfigs.lastIndex,
               isTesting = config.id in testingProviderIds,
@@ -252,6 +299,7 @@ fun ApiSourcesScreen(
                 showAddEditDialog = true
               },
               onDeleteClick = { viewModel.deleteProvider(config.id) },
+              onSelectVoice = { inspectedVoice = it },
             )
           }
         }
@@ -284,6 +332,92 @@ fun ApiSourcesScreen(
       },
     )
   }
+
+  inspectedVoice?.let { voice ->
+    VoiceActionsDialog(
+      voice = voice,
+      presets = presets,
+      isTestingVoice = testingVoiceId == voice.id,
+      onPreviewVoice = { viewModel.testSingleVoice(voice) },
+      onAssignToPreset = { presetId -> viewModel.assignVoiceToPreset(voice, presetId) },
+      onUseOnActiveSegment = {
+        onAssignVoiceToActiveSegment(voice)
+        val shortName = voice.name.substringBefore(" •")
+        localSnackMessage = "Applied '$shortName' to active segment"
+        inspectedVoice = null
+      },
+      onDismiss = { inspectedVoice = null },
+    )
+  }
+}
+
+@Composable
+private fun VoiceSetupGuideCard(
+  mappedPresetCount: Int,
+  totalPresetCount: Int,
+  onQuickAddApi: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("voice_setup_guide_card"),
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+  ) {
+    Column(
+      modifier = Modifier.padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.AutoAwesome,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp),
+          )
+          Text(
+            text = stringResource(R.string.voice_setup_guide_title),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+        }
+        Surface(
+          shape = RoundedCornerShape(999.dp),
+          color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+        ) {
+          Text(
+            text = "$mappedPresetCount/$totalPresetCount mapped",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+      }
+      Text(
+        text = stringResource(R.string.voice_setup_guide_body),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      OutlinedButton(
+        onClick = onQuickAddApi,
+        modifier = Modifier.minimumInteractiveComponentSize().testTag("guide_add_api_button"),
+      ) {
+        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(stringResource(R.string.action_add_api))
+      }
+    }
+  }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -293,14 +427,15 @@ private fun BuiltInDeviceTtsCard(
   testResult: ProviderTestResult?,
   isTesting: Boolean,
   onTestClick: () -> Unit,
+  onSelectVoice: (VoiceProfile) -> Unit,
 ) {
   var showAllVoices by remember { mutableStateOf(false) }
 
-  Card(
-    modifier = Modifier.fillMaxWidth().testTag("builtin_tts_card"),
-    shape = RoundedCornerShape(18.dp),
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+  Box(
+    modifier = Modifier
+      .fillMaxWidth()
+      .studioGlassCard(shape = RoundedCornerShape(18.dp))
+      .testTag("builtin_tts_card"),
   ) {
     Column(
       modifier = Modifier.padding(16.dp),
@@ -367,27 +502,28 @@ private fun BuiltInDeviceTtsCard(
         TestResultBanner(result = res)
       }
 
-      val displayedVoices = if (showAllVoices) voices else voices.take(6)
+      Text(
+        text = stringResource(R.string.voice_chip_tap_hint),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+
+      val displayedVoices = if (showAllVoices) voices else voices.take(8)
       FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         displayedVoices.forEach { voice ->
-          Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-          ) {
-            Text(
-              text = "${voice.name} (${voice.languageCode})",
-              style = MaterialTheme.typography.labelSmall,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-            )
-          }
+          SelectableVoiceChip(
+            voice = voice,
+            testTag = "builtin_voice_chip_${voice.id}",
+            onClick = { onSelectVoice(voice) },
+          )
         }
       }
 
-      if (voices.size > 6) {
+      if (voices.size > 8) {
         TextButton(
           onClick = { showAllVoices = !showAllVoices },
           modifier = Modifier.minimumInteractiveComponentSize(),
@@ -395,6 +531,61 @@ private fun BuiltInDeviceTtsCard(
           Text(if (showAllVoices) "Show fewer voices" else "Show all ${voices.size} voices")
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun SelectableVoiceChip(
+  voice: VoiceProfile,
+  testTag: String,
+  onClick: () -> Unit,
+) {
+  val isHq =
+    !voice.isBuiltIn ||
+      voice.name.contains("HQ", ignoreCase = true) ||
+      voice.name.contains("Neural", ignoreCase = true)
+  Surface(
+    modifier = Modifier
+      .minimumInteractiveComponentSize()
+      .clickable(onClick = onClick)
+      .testTag(testTag),
+    shape = RoundedCornerShape(10.dp),
+    color =
+      if (isHq) {
+        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+      } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+      },
+    border =
+      BorderStroke(
+        1.dp,
+        if (isHq) {
+          MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+        } else {
+          MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)
+        },
+      ),
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.GraphicEq,
+        contentDescription = null,
+        tint =
+          if (isHq) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(14.dp),
+      )
+      Text(
+        text = "${voice.name} (${voice.languageCode})",
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = if (isHq) FontWeight.SemiBold else FontWeight.Medium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
     }
   }
 }
@@ -432,9 +623,11 @@ private fun EmptyCustomApisCard(onAddClick: () -> Unit) {
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomApiProviderCard(
   config: ApiProviderConfig,
+  voices: List<VoiceProfile>,
   canMoveUp: Boolean,
   canMoveDown: Boolean,
   isTesting: Boolean,
@@ -445,7 +638,10 @@ private fun CustomApiProviderCard(
   onTestClick: () -> Unit,
   onEditClick: () -> Unit,
   onDeleteClick: () -> Unit,
+  onSelectVoice: (VoiceProfile) -> Unit,
 ) {
+  var showAllCustomVoices by remember { mutableStateOf(false) }
+
   Card(
     modifier = Modifier.fillMaxWidth().testTag("provider_card_${config.id}"),
     shape = RoundedCornerShape(16.dp),
@@ -523,6 +719,37 @@ private fun CustomApiProviderCard(
         TestResultBanner(result = res)
       }
 
+      if (voices.isNotEmpty()) {
+        Text(
+          text = "Available voices (${voices.size}) — tap to preview or assign",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+          fontWeight = FontWeight.Medium,
+        )
+        val displayed = if (showAllCustomVoices) voices else voices.take(6)
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          displayed.forEach { voice ->
+            SelectableVoiceChip(
+              voice = voice,
+              testTag = "custom_voice_chip_${voice.id}",
+              onClick = { onSelectVoice(voice) },
+            )
+          }
+        }
+        if (voices.size > 6) {
+          TextButton(
+            onClick = { showAllCustomVoices = !showAllCustomVoices },
+            modifier = Modifier.minimumInteractiveComponentSize(),
+          ) {
+            Text(if (showAllCustomVoices) "Show fewer voices" else "Show all ${voices.size} voices")
+          }
+        }
+      }
+
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -579,6 +806,158 @@ private fun CustomApiProviderCard(
       }
     }
   }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VoiceActionsDialog(
+  voice: VoiceProfile,
+  presets: List<VoicePreset>,
+  isTestingVoice: Boolean,
+  onPreviewVoice: () -> Unit,
+  onAssignToPreset: (String) -> Unit,
+  onUseOnActiveSegment: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+          text = voice.name.substringBefore(" •"),
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+        )
+        Text(
+          text =
+            if (voice.isBuiltIn) {
+              stringResource(R.string.voice_dialog_provider_builtin)
+            } else {
+              stringResource(R.string.voice_dialog_provider_custom)
+            },
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            Text(
+              text = "Language: ${voice.languageCode}",
+              style = MaterialTheme.typography.bodySmall,
+              fontWeight = FontWeight.Medium,
+            )
+            Text(
+              text = "Details: ${voice.name}",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            voice.remoteVoiceId?.takeIf { it.isNotBlank() }?.let { remoteId ->
+              Text(
+                text = "Model / Voice ID: $remoteId",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+
+        Button(
+          onClick = onPreviewVoice,
+          enabled = !isTestingVoice,
+          modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag("preview_voice_button"),
+        ) {
+          if (isTestingVoice) {
+            CircularProgressIndicator(
+              modifier = Modifier.size(16.dp),
+              strokeWidth = 2.dp,
+              color = MaterialTheme.colorScheme.onPrimary,
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.action_testing_voice))
+          } else {
+            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(stringResource(R.string.action_test_voice))
+          }
+        }
+
+        OutlinedButton(
+          onClick = onUseOnActiveSegment,
+          modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag("use_voice_active_segment_button"),
+        ) {
+          Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(17.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(stringResource(R.string.action_use_on_active_segment))
+        }
+
+        HorizontalDivider()
+
+        Text(
+          text = stringResource(R.string.action_assign_to_preset),
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.SemiBold,
+        )
+
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          presets.forEach { preset ->
+            val isMappedToThisVoice = preset.preferredVoiceProfileId == voice.id
+            FilterChip(
+              selected = isMappedToThisVoice,
+              onClick = { onAssignToPreset(preset.id) },
+              leadingIcon =
+                if (isMappedToThisVoice) {
+                  {
+                    Icon(
+                      imageVector = Icons.Rounded.Check,
+                      contentDescription = null,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  }
+                } else {
+                  null
+                },
+              label = { Text(preset.name, maxLines = 1) },
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("assign_voice_preset_${preset.id}"),
+            )
+          }
+        }
+      }
+    },
+    confirmButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.minimumInteractiveComponentSize(),
+      ) {
+        Text("Done")
+      }
+    },
+  )
 }
 
 @Composable

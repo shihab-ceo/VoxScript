@@ -54,6 +54,11 @@ object SegmentEditor {
     clearPitchOverride: Boolean = false,
     rateOverride: Float? = null,
     clearRateOverride: Boolean = false,
+    appliedPresetId: String? = null,
+    appliedPresetName: String? = null,
+    appliedPresetIsCustom: Boolean? = null,
+    clearAppliedPreset: Boolean = false,
+    statusOverride: SegmentStatus? = null,
   ): List<TextSegment> {
     val targetIndex = segments.indexOfFirst { it.id == segmentId }
     if (targetIndex == -1) return segments
@@ -78,6 +83,24 @@ object SegmentEditor {
         rateOverride != null -> ModelDefaults.clampRate(rateOverride)
         else -> current.rateOverride
       }
+    val nextPresetId =
+      when {
+        clearAppliedPreset -> null
+        appliedPresetId != null -> appliedPresetId
+        else -> current.appliedPresetId
+      }
+    val nextPresetName =
+      when {
+        clearAppliedPreset -> null
+        appliedPresetName != null -> appliedPresetName
+        else -> current.appliedPresetName
+      }
+    val nextPresetIsCustom =
+      when {
+        clearAppliedPreset -> false
+        appliedPresetIsCustom != null -> appliedPresetIsCustom
+        else -> current.appliedPresetIsCustom
+      }
 
     val synthesisChanged =
       ScriptParser.normalizeText(current.text) != nextText ||
@@ -94,7 +117,10 @@ object SegmentEditor {
           pauseAfterMs = nextPause,
           pitchOverride = nextPitch,
           rateOverride = nextRate,
-          status = SegmentStatus.PENDING,
+          appliedPresetId = nextPresetId,
+          appliedPresetName = nextPresetName,
+          appliedPresetIsCustom = nextPresetIsCustom,
+          status = statusOverride ?: SegmentStatus.PENDING,
           cachedAudioPath = null,
           errorMessage = null,
         )
@@ -102,6 +128,10 @@ object SegmentEditor {
         current.copy(
           speakerLabel = nextSpeaker,
           pauseAfterMs = nextPause,
+          appliedPresetId = nextPresetId,
+          appliedPresetName = nextPresetName,
+          appliedPresetIsCustom = nextPresetIsCustom,
+          status = statusOverride ?: current.status,
         )
       }
 
